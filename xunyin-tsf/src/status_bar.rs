@@ -1511,6 +1511,9 @@ fn bar_hwnd() -> Option<HWND> {
 
 fn ui_thread_entry() {
     unsafe {
+        // 状态栏窗口与这条消息循环活到进程退出，代码/窗口过程都在本 DLL 里：
+        // 一旦创建就钉住模块，否则 COM 会把模块卸掉、下一次 WM_TIMER 就踩空。
+        crate::lifetime::pin_runtime("状态栏 UI 线程");
         if !ensure_window_class() {
             return;
         }

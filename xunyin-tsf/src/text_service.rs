@@ -143,6 +143,9 @@ pub struct SharedState {
     pub full_shape: bool,
     pub ascii_punct: bool,
     pub composition: Option<ITfComposition>,
+    /// `ITfThreadMgrEventSink` 的 advise cookie（Deactivate 时必须 UnadviseSink，
+    /// 否则 MSCTF 会一直向已经失活的 TIP 派发焦点事件，且模块永远无法安全卸载）。
+    pub tm_sink_cookie: Option<u32>,
     pub ui_element_mgr: Option<ITfUIElementMgr>,
     pub ui_element: Option<windows_core::ComObject<CandidateListUI>>,
     pub ui_element_id: Option<u32>,
@@ -174,12 +177,15 @@ unsafe impl Send for SharedState {}
 )]
 pub struct TextService {
     shared: Arc<Mutex<SharedState>>,
+    /// 让 `DllCanUnloadNow` 在本对象还活着时说 S_FALSE（细节见 `lifetime`）。
+    _life: crate::lifetime::ComLifetime,
 }
 
 impl TextService {
     pub fn new() -> Self {
         Self {
             shared: Arc::new(Mutex::new(SharedState::default())),
+            _life: crate::lifetime::ComLifetime::new(),
         }
     }
 }
@@ -300,12 +306,12 @@ impl TextService_Impl {
         let tid = st.tid;
         drop(st);
         let sink: ITfCompositionSink = self.to_interface();
-        let session = windows_core::ComObject::new(EditSession {
-            shared: self.shared.clone(),
-            context: context.clone(),
+        let session = windows_core::ComObject::new(EditSession::new(
+            self.shared.clone(),
+            context.clone(),
             sink,
             action,
-        });
+        ));
         let session_if: ITfEditSession = session.cast()?;
         // 注意：TF_ES_SYNC 单独使用只是「同步只读」会话，组合串写入
         // 必须叠加 TF_ES_READWRITE（位 1|2|4 = 7）才能 SetText/SetSelection。
@@ -535,7 +541,9 @@ impl TextService_Impl {
         let mut commit = String::new();
         if let Some(arc) = engine::ensure_engine() {
             if let Ok(mut e) = arc.lock() {
-                if e.select_candidate(rime_idx) {
+                // 页内下标 → librime 的「当前页选词」接口。用全局的
+                // select_candidate 在翻页后会选到第一页的词。
+                if e.select_candidate_on_current_page(rime_idx) {
                     commit = e.get_commit_text();
                 }
             }
@@ -850,17 +858,26 @@ impl TextService_Impl {
                         Ok(st) => (st.overlay.clone(), st.cand_map.clone()),
                         Err(_) => (Vec::new(), Vec::new()),
                     };
-                    let victim = if i < overlay.len() {
-                        Some(overlay[i].clone())
+                    // 叠加候选不在 Rime 候选表里，只能记黑名单，不能删词；
+                    // 页内 Rime 下标才是 librime 删词接口要的参数（显示下标会被
+                    // 黑名单过滤/叠加候选顶偏，删掉旁边那个词）。
+                    let rime_idx = if i < overlay.len() {
+                        None
                     } else {
                         let disp = i - overlay.len();
-                        let rime_idx = map.get(disp).copied().unwrap_or(disp);
-                        eng.get_context()
-                            .and_then(|c| c.candidates.get(rime_idx).map(|x| x.text.clone()))
+                        Some(map.get(disp).copied().unwrap_or(disp))
+                    };
+                    let victim = match rime_idx {
+                        Some(ri) => eng
+                            .get_context()
+                            .and_then(|c| c.candidates.get(ri).map(|x| x.text.clone())),
+                        None => overlay.get(i).cloned(),
                     };
                     // librime 的删词只对用户词库的学习词有效，词库原生词删不掉，
                     // 所以再记一层自己的黑名单，保证"删了就不再出现"。
-                    let api_ok = eng.delete_candidate_on_current_page(i.saturating_sub(overlay.len()));
+                    let api_ok = rime_idx
+                        .map(|ri| eng.delete_candidate_on_current_page(ri))
+                        .unwrap_or(false);
                     let blocked = victim.as_deref().map(xunyin_rime::blocklist::block).unwrap_or(false);
                     match &victim {
                         Some(w) => {
@@ -1117,7 +1134,13 @@ impl TextService_Impl {
             }
             (c, m)
         };
-        let disp_selected = if overlay.is_empty() { selected } else { 0 };
+        // 高亮位置要按显示列表换算：selected 是 Rime 页内下标，而显示列表被
+        // 黑名单过滤/叠加候选改过顺序，直接照搬会高亮到另一个词上。
+        let disp_selected = if overlay.is_empty() {
+            cand_map.iter().position(|&ri| ri == selected).unwrap_or(0)
+        } else {
+            0
+        };
         if let Ok(mut st) = self.shared.lock() {
             st.overlay = overlay;
             st.cand_map = cand_map;
@@ -1298,6 +1321,19 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         // 线程管理器事件订阅（焦点/文档切换）
         let source: ITfSource = tim.cast()?;
         let tm_sink: ITfThreadMgrEventSink = self.to_interface();
+        // 防御：同一个对象被重复 Activate（没先 Deactivate）时，先收回旧订阅，
+        // 否则旧 cookie 就泄漏了，MSCTF 会重复派发同一事件。
+        let stale = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|mut st| st.tm_sink_cookie.take());
+        if let Some(old) = stale {
+            crate::tsf_log!("TSF Activate: 收回遗留的 thread mgr sink cookie={old}");
+            unsafe {
+                let _ = source.UnadviseSink(old);
+            }
+        }
         let cookie = unsafe { source.AdviseSink(&ITfThreadMgrEventSink::IID, &tm_sink) };
         crate::tsf_log!(
             "TSF Activate: thread mgr sink cookie={}",
@@ -1306,7 +1342,13 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
                 Err(e) => format!("ERR {e}"),
             }
         );
-        cookie?;
+        let cookie = cookie?;
+        // 记住 cookie：Deactivate 必须收回订阅，否则 MSCTF 会继续向已失活的 TIP
+        // 派发 OnSetFocus/OnUninitDocumentMgr（日志里“TSF Deactivate 之后还在
+        // OnSetFocus”就是这么来的），模块也永远无法安全卸载。
+        if let Ok(mut st) = self.shared.lock() {
+            st.tm_sink_cookie = Some(cookie);
+        }
         // 按键事件订阅（前台键盘）
         let ksm: ITfKeystrokeMgr = tim.cast()?;
         let key_sink: ITfKeyEventSink = self.to_interface();
@@ -1348,31 +1390,52 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
 
     fn Deactivate(&self) -> Result<()> {
         crate::tsf_log!("TSF Deactivate");
-        let mut st = self.shared.lock().map_err(lock_error)?;
-        if let (Some(mgr), Some(id)) = (st.ui_element_mgr.clone(), st.ui_element_id.take()) {
+        // 先把要用的句柄取出来、把状态清干净，**再**释放锁去调 COM：
+        // UnadviseSink/UnadviseKeyEventSink 是同步回调宿主/MSCTF 的路径，
+        // 持着 shared 锁调它们，一旦 MSCTF 转头调进我们的 sink 就是自锁。
+        let (ui_element_mgr, ui_element_id, tim, tid, tm_cookie) = {
+            let mut st = self.shared.lock().map_err(lock_error)?;
+            let out = (
+                st.ui_element_mgr.clone(),
+                st.ui_element_id.take(),
+                st.thread_mgr.take(),
+                st.tid,
+                st.tm_sink_cookie.take(),
+            );
+            st.ui_element = None;
+            st.active = false;
+            st.ui_element_mgr = None;
+            st.focused_doc = None;
+            st.last_context = None;
+            st.caret_origin = None;
+            st.comp_rect = None;
+            st.composition = None;
+            st.shift_down = false;
+            st.shift_chord = false;
+            st.pending_caret = 0;
+            out
+        };
+        if let (Some(mgr), Some(id)) = (ui_element_mgr, ui_element_id) {
             unsafe {
                 let _ = mgr.EndUIElement(id);
             }
         }
-        st.ui_element = None;
-        if let Some(tim) = st.thread_mgr.clone() {
+        if let Some(tim) = tim {
             if let Ok(ksm) = tim.cast::<ITfKeystrokeMgr>() {
                 unsafe {
-                    let _ = ksm.UnadviseKeyEventSink(st.tid);
+                    let _ = ksm.UnadviseKeyEventSink(tid);
                 }
             }
+            // 收回线程管理器事件订阅：不收回的话 MSCTF 还会往这个已失活的 TIP 派发
+            // 焦点/文档事件（日志里能看到 Deactivate 之后仍有 OnSetFocus），
+            // 而且它一直持着我们的对象引用，模块永远卸不干净。
+            if let (Some(cookie), Ok(src)) = (tm_cookie, tim.cast::<ITfSource>()) {
+                unsafe {
+                    let _ = src.UnadviseSink(cookie);
+                }
+                crate::tsf_log!("TSF Deactivate: thread mgr sink unadvised (cookie={cookie})");
+            }
         }
-        st.active = false;
-        st.thread_mgr = None;
-        st.ui_element_mgr = None;
-        st.focused_doc = None;
-        st.last_context = None;
-        st.caret_origin = None;
-        st.comp_rect = None;
-        st.composition = None;
-        st.shift_down = false;
-        st.shift_chord = false;
-        st.pending_caret = 0;
         crate::status_bar::hide_status_bar();
         crate::candidate_window::hide_candidates();
         Ok(())
@@ -1422,6 +1485,10 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                 st.caret_origin = None;
                 st.comp_rect = None;
                 st.composition = None;
+                // 旧上下文所属的文档可能已经被应用 uninit：继续拿着它去
+                // RequestEditSession 会让 MSCTF 访问已释放的 TextStore。
+                // 下一次按键/组合会重新写入 last_context。
+                st.last_context = None;
                 st.shift_down = false;
                 st.shift_chord = false;
                 st.pending_caret = 0;
@@ -1629,7 +1696,7 @@ impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
             return Err(windows::Win32::Foundation::E_INVALIDARG.into());
         }
         Ok(ITfDisplayAttributeInfo::from(
-            display_attr::DisplayAttributeInfo,
+            display_attr::DisplayAttributeInfo::new(),
         ))
     }
 }

@@ -7,7 +7,17 @@ use windows_core::{implement, Result, BSTR, BOOL, GUID};
 
 /// 单个显示属性。
 #[implement(ITfDisplayAttributeInfo)]
-pub struct DisplayAttributeInfo;
+pub struct DisplayAttributeInfo {
+    _life: crate::lifetime::ComLifetime,
+}
+
+impl DisplayAttributeInfo {
+    pub fn new() -> Self {
+        Self {
+            _life: crate::lifetime::ComLifetime::new(),
+        }
+    }
+}
 
 impl ITfDisplayAttributeInfo_Impl for DisplayAttributeInfo_Impl {
     fn GetGUID(&self) -> Result<GUID> {
@@ -63,11 +73,15 @@ impl ITfDisplayAttributeInfo_Impl for DisplayAttributeInfo_Impl {
 #[implement(IEnumTfDisplayAttributeInfo)]
 pub struct EnumDisplayAttributes {
     done: Cell<bool>,
+    _life: crate::lifetime::ComLifetime,
 }
 
 impl EnumDisplayAttributes {
     pub fn new() -> Self {
-        Self { done: Cell::new(false) }
+        Self {
+            done: Cell::new(false),
+            _life: crate::lifetime::ComLifetime::new(),
+        }
     }
 }
 
@@ -75,6 +89,7 @@ impl IEnumTfDisplayAttributeInfo_Impl for EnumDisplayAttributes_Impl {
     fn Clone(&self) -> Result<IEnumTfDisplayAttributeInfo> {
         Ok(IEnumTfDisplayAttributeInfo::from(EnumDisplayAttributes {
             done: Cell::new(self.done.get()),
+            _life: crate::lifetime::ComLifetime::new(),
         }))
     }
 
@@ -88,7 +103,7 @@ impl IEnumTfDisplayAttributeInfo_Impl for EnumDisplayAttributes_Impl {
             let mut fetched = 0u32;
             if ulcount >= 1 && !self.done.get() {
                 if !rginfo.is_null() {
-                    *rginfo = Some(ITfDisplayAttributeInfo::from(DisplayAttributeInfo));
+                    *rginfo = Some(ITfDisplayAttributeInfo::from(DisplayAttributeInfo::new()));
                 }
                 self.done.set(true);
                 fetched = 1;

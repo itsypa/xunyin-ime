@@ -98,6 +98,7 @@ fn ensure_window_class() -> bool {
 #[implement(ITfCompositionSink)]
 struct CompSink {
     shared: Arc<Mutex<SharedState>>,
+    _life: crate::lifetime::ComLifetime,
 }
 
 impl ITfCompositionSink_Impl for CompSink_Impl {
@@ -118,6 +119,7 @@ impl ITfCompositionSink_Impl for CompSink_Impl {
 struct CaretProbe {
     shared: Arc<Mutex<SharedState>>,
     context: ITfContext,
+    _life: crate::lifetime::ComLifetime,
 }
 
 impl ITfEditSession_Impl for CaretProbe_Impl {
@@ -165,6 +167,7 @@ pub fn probe_anchor_now(
     let probe = windows_core::ComObject::new(CaretProbe {
         shared: shared.clone(),
         context: ctx.clone(),
+        _life: crate::lifetime::ComLifetime::new(),
     });
     let sess: ITfEditSession = match probe.cast() {
         Ok(s) => s,
@@ -195,6 +198,7 @@ fn schedule_commit(shared: &Arc<Mutex<SharedState>>, commit: String) {
     }
     let sink: ITfCompositionSink = match windows_core::ComObject::new(CompSink {
         shared: shared.clone(),
+        _life: crate::lifetime::ComLifetime::new(),
     })
     .cast()
     {
@@ -206,12 +210,12 @@ fn schedule_commit(shared: &Arc<Mutex<SharedState>>, commit: String) {
     } else {
         EditAction::Commit(commit)
     };
-    let session = windows_core::ComObject::new(EditSession {
-        shared: shared.clone(),
-        context: ctx.clone(),
+    let session = windows_core::ComObject::new(EditSession::new(
+        shared.clone(),
+        ctx.clone(),
         sink,
         action,
-    });
+    ));
     let sess: ITfEditSession = match session.cast() {
         Ok(s) => s,
         Err(_) => return,
@@ -302,6 +306,8 @@ unsafe impl Sync for CandidateWindow {}
 
 impl CandidateWindow {
     fn new(shared: Arc<Mutex<SharedState>>) -> Self {
+        // 候选窗是进程内常驻窗口（隐藏但不销毁），窗口过程在本 DLL 里：钉住模块。
+        crate::lifetime::pin_runtime("候选窗");
         let hwnd = if ensure_window_class() {
             create_hwnd()
         } else {
@@ -485,6 +491,7 @@ impl CandidateWindow {
         let probe = windows_core::ComObject::new(CaretProbe {
             shared: shared.clone(),
             context: ctx.clone(),
+            _life: crate::lifetime::ComLifetime::new(),
         });
         let sess: ITfEditSession = match probe.cast() {
             Ok(s) => s,
@@ -968,7 +975,9 @@ impl CandidateWindow {
         let mut commit = String::new();
         if let Some(eng) = engine::ensure_engine() {
             if let Ok(mut e) = eng.lock() {
-                if e.select_candidate(index) {
+                // 显示下标是**当前页**内的下标：必须用「当前页选词」接口，
+                // 用全局的 select_candidate 在翻页后会选到第一页的词。
+                if e.select_candidate_on_current_page(index) {
                     commit = e.get_commit_text();
                 }
             }

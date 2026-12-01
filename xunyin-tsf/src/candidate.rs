@@ -14,6 +14,17 @@ use windows_core::{implement, Result, BSTR, BOOL, GUID};
 pub struct CandidateString {
     pub text: String,
     pub index: u32,
+    _life: crate::lifetime::ComLifetime,
+}
+
+impl CandidateString {
+    pub fn new(text: String, index: u32) -> Self {
+        Self {
+            text,
+            index,
+            _life: crate::lifetime::ComLifetime::new(),
+        }
+    }
 }
 
 impl ITfCandidateString_Impl for CandidateString_Impl {
@@ -31,6 +42,17 @@ impl ITfCandidateString_Impl for CandidateString_Impl {
 pub struct EnumCandidates {
     pub items: Vec<String>,
     pub pos: Cell<usize>,
+    _life: crate::lifetime::ComLifetime,
+}
+
+impl EnumCandidates {
+    pub fn new(items: Vec<String>) -> Self {
+        Self {
+            items,
+            pos: Cell::new(0),
+            _life: crate::lifetime::ComLifetime::new(),
+        }
+    }
 }
 
 impl IEnumTfCandidates_Impl for EnumCandidates_Impl {
@@ -38,6 +60,7 @@ impl IEnumTfCandidates_Impl for EnumCandidates_Impl {
         Ok(IEnumTfCandidates::from(EnumCandidates {
             items: self.items.clone(),
             pos: Cell::new(self.pos.get()),
+            _life: crate::lifetime::ComLifetime::new(),
         }))
     }
 
@@ -53,10 +76,7 @@ impl IEnumTfCandidates_Impl for EnumCandidates_Impl {
             while fetched < ulcount && pos < self.items.len() {
                 if !ppcand.is_null() {
                     *ppcand.add(fetched as usize) = Some(ITfCandidateString::from(
-                        CandidateString {
-                            text: self.items[pos].clone(),
-                            index: pos as u32,
-                        },
+                        CandidateString::new(self.items[pos].clone(), pos as u32),
                     ));
                 }
                 fetched += 1;
@@ -89,6 +109,7 @@ pub struct CandidateListUI {
     selection: Cell<u32>,
     doc_mgr: RefCell<Option<ITfDocumentMgr>>,
     shown: Cell<bool>,
+    _life: crate::lifetime::ComLifetime,
 }
 
 impl CandidateListUI {
@@ -98,6 +119,7 @@ impl CandidateListUI {
             selection: Cell::new(0),
             doc_mgr: RefCell::new(None),
             shown: Cell::new(false),
+            _life: crate::lifetime::ComLifetime::new(),
         }
     }
 
@@ -112,10 +134,9 @@ impl CandidateListUI {
 impl ITfCandidateList_Impl for CandidateListUI_Impl {
     fn EnumCandidates(&self) -> Result<IEnumTfCandidates> {
         crate::tsf_log!("[cand] EnumCandidates called (count={})", self.candidates.borrow().len());
-        Ok(IEnumTfCandidates::from(EnumCandidates {
-            items: self.candidates.borrow().clone(),
-            pos: Cell::new(0),
-        }))
+        Ok(IEnumTfCandidates::from(EnumCandidates::new(
+            self.candidates.borrow().clone(),
+        )))
     }
 
     fn GetCandidate(&self, nindex: u32) -> Result<ITfCandidateString> {
@@ -125,10 +146,7 @@ impl ITfCandidateList_Impl for CandidateListUI_Impl {
             .get(nindex as usize)
             .cloned()
             .unwrap_or_default();
-        Ok(ITfCandidateString::from(CandidateString {
-            text,
-            index: nindex,
-        }))
+        Ok(ITfCandidateString::from(CandidateString::new(text, nindex)))
     }
 
     fn GetCandidateNum(&self) -> Result<u32> {

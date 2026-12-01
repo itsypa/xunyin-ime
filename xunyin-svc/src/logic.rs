@@ -339,7 +339,9 @@ impl Logic {
         let rime_idx = self.cand_map.get(disp).copied().unwrap_or(disp);
         let mut commit = String::new();
         if let Some(e) = self.engine() {
-            if e.select_candidate(rime_idx) {
+            // 必须选「当前页」：ime 侧给的永远是页内下标，librime 的
+            // select_candidate 却是跨页全局下标，翻页后会选到第一页的词。
+            if e.select_candidate_on_current_page(rime_idx) {
                 commit = e.get_commit_text();
             }
         }
@@ -592,19 +594,28 @@ impl Logic {
 
     /// 删词：先找到显示位置对应的词，再调 librime + 记黑名单。
     fn delete_at(&mut self, index: usize, out: &mut Reply) {
-        let victim = if index < self.overlay.len() {
-            Some(self.overlay[index].clone())
+        // 显示位置 → 页内 Rime 下标（黑名单过滤过，不能直接用显示位置）。
+        // 叠加候选（快捷输入/联想）不在 Rime 候选表里，只能记黑名单、不能删词。
+        let rime_idx = if index < self.overlay.len() {
+            None
         } else {
             let disp = index - self.overlay.len();
-            let rime_idx = self.cand_map.get(disp).copied().unwrap_or(disp);
-            self.engine()
+            Some(self.cand_map.get(disp).copied().unwrap_or(disp))
+        };
+        let victim = match rime_idx {
+            Some(ri) => self
+                .engine()
                 .and_then(|e| e.get_context())
-                .and_then(|c| c.candidates.get(rime_idx).map(|x| x.text.clone()))
+                .and_then(|c| c.candidates.get(ri).map(|x| x.text.clone())),
+            None => self.overlay.get(index).cloned(),
         };
         if let Some(w) = victim {
-            let disp = index.saturating_sub(self.overlay.len());
-            if let Some(e) = self.engine() {
-                let _ = e.delete_candidate_on_current_page(disp);
+            if let Some(ri) = rime_idx {
+                if let Some(e) = self.engine() {
+                    // 删的必须是**页内 Rime 下标**：传显示下标时，黑名单过滤/
+                    // 叠加候选造成的错位会把旁边那个词删掉。
+                    let _ = e.delete_candidate_on_current_page(ri);
+                }
             }
             blocklist::block(&w);
             // 不记用户词（日志可能被打进诊断包）：只记长度与结果
@@ -715,7 +726,17 @@ impl Logic {
         out.overlay_len = overlay.len();
         out.comments = overlay_comments.into_iter().chain(f_m).collect();
         out.candidates = overlay.iter().cloned().chain(f_c).collect();
-        out.selected = if overlay.is_empty() { selected } else { 0 };
+        // 高亮位置也要换算：`selected` 是 Rime 页内下标，而显示列表被黑名单/
+        // 叠加候选改过顺序与长度。直接照搬会把高亮画到另一个词上——看起来就是
+        // “候选框选中的词和上屏的词不一致”。
+        out.selected = if overlay.is_empty() {
+            cand_map
+                .iter()
+                .position(|&ri| ri == selected)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         out.page = page;
         if page_size > 0 {
             out.page_size = page_size;

@@ -29,6 +29,25 @@ pub struct EditSession {
     pub context: ITfContext,
     pub sink: ITfCompositionSink,
     pub action: EditAction,
+    /// 会话对象可能被 MSCTF 异步持有：模块不能在它活着时卸载。
+    _life: crate::lifetime::ComLifetime,
+}
+
+impl EditSession {
+    pub fn new(
+        shared: Arc<Mutex<SharedState>>,
+        context: ITfContext,
+        sink: ITfCompositionSink,
+        action: EditAction,
+    ) -> Self {
+        Self {
+            shared,
+            context,
+            sink,
+            action,
+            _life: crate::lifetime::ComLifetime::new(),
+        }
+    }
 }
 
 impl ITfEditSession_Impl for EditSession_Impl {

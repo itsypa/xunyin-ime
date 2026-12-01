@@ -47,6 +47,9 @@ pub fn ensure_engine() -> Option<Arc<Mutex<RimeEngine>>> {
     let fresh = build_engine()?;
     let arc = Arc::new(Mutex::new(fresh));
     let _ = ENGINE.set(arc.clone());
+    // 引擎（及其加载的 rime.dll、后台维护线程）常驻进程，代码在本 DLL 里：
+    // 创建即钉住模块，DllCanUnloadNow 从此回答 S_FALSE。
+    crate::lifetime::pin_runtime("librime 引擎");
     Some(arc)
 }
 

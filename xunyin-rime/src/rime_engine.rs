@@ -644,7 +644,12 @@ impl RimeEngine {
         Some(snapshot)
     }
 
-    /// 选择候选项（index 从 0 开始）。
+    /// 选择候选项（index 是**整份候选表**里的全局下标，从 0 开始）。
+    ///
+    /// 界面侧不要用它：候选窗显示的是**当前页**（`get_context` 只回一页），
+    /// 数字键/鼠标点击给的也是页内下标。两者混用就会出现
+    /// “翻到第 2 页，按 1/空格，上屏的却是第 1 页那个词”——请用
+    /// [`Self::select_candidate_on_current_page`]。
     pub fn select_candidate(&mut self, index: usize) -> bool {
         let id = self.ensure_session();
         if id == 0 {
@@ -653,6 +658,31 @@ impl RimeEngine {
         let api = unsafe { &*self.api };
         if let Some(f) = api.select_candidate {
             return unsafe { f(id, index) } != 0;
+        }
+        false
+    }
+
+    /// 选择**当前页**第 `index` 个候选（页内下标，从 0 开始）。
+    ///
+    /// 候选窗/数字键/点击选词都必须走这里：librime 的 `select_candidate` 是
+    /// 跨页的全局下标，翻页后直接传页内下标会选到第一页的词（真实故障：
+    /// “候选词选项与上屏词不一致”）。
+    pub fn select_candidate_on_current_page(&mut self, index: usize) -> bool {
+        let id = self.ensure_session();
+        if id == 0 {
+            return false;
+        }
+        let api = unsafe { &*self.api };
+        if let Some(f) = api.select_candidate_on_current_page {
+            return unsafe { f(id, index) } != 0;
+        }
+        // 老 librime 没有页内接口：用 page_no * page_size 换算成全局下标
+        if let Some(f) = api.select_candidate {
+            let base = self
+                .get_context()
+                .map(|c| (c.page_no.max(0) as usize) * (c.page_size.max(0) as usize))
+                .unwrap_or(0);
+            return unsafe { f(id, base + index) } != 0;
         }
         false
     }

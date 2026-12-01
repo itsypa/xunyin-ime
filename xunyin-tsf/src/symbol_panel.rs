@@ -728,6 +728,8 @@ static STARTED: OnceLock<()> = OnceLock::new();
 
 fn panel_hwnd() -> Option<HWND> {
     STARTED.get_or_init(|| {
+        // 面板线程活到进程退出，代码在本 DLL 里：钉住模块。
+        crate::lifetime::pin_runtime("符号面板 UI 线程");
         let _ = std::thread::Builder::new()
             .name("xunyin-symbol-panel".into())
             .spawn(ui_thread);

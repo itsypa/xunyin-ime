@@ -64,6 +64,8 @@ pub fn status_line() -> String {
 pub fn poll() {
     STARTED.get_or_init(|| {
         crate::tsf_log!("svc: 启动服务客户端线程（期望 tag={SVC_TAG}）");
+        // 这条线程活到进程退出，代码在本 DLL 里：钉住模块，绝不卸载。
+        crate::lifetime::pin_runtime("svc 客户端线程");
         std::thread::spawn(worker);
     });
 }
