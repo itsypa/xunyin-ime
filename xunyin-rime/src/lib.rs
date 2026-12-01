@@ -26,7 +26,8 @@ pub mod web_mode;
 
 pub use config::{XunyinConfig, load_config, save_config, user_data_dir};
 pub use rime_engine::{
-    Candidate, RimeCandidatePreviewSnapshot, RimeContextSnapshot, RimeEngine, RimeStatusSnapshot,
+    librime_version, Candidate, RimeCandidatePreviewSnapshot, RimeContextSnapshot, RimeEngine,
+    RimeStatusSnapshot,
 };
 pub use rime_ffi::{
     kRimeModifierAlt, kRimeModifierCaps, kRimeModifierControl, kRimeModifierRelease,

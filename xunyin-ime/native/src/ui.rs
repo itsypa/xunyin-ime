@@ -459,7 +459,7 @@ const PAGES: [PageDef; 9] = [
     PageDef { icon: "\u{E8C4}", title: "状态栏与皮肤", subtitle: "右下角状态栏与界面资源文件", group: "外观" },
     PageDef { icon: "\u{E8F1}", title: "词库管理", subtitle: "词库统计、细胞词库、导入与备份", group: "词库" },
     PageDef { icon: "\u{E8A5}", title: "自定义短语", subtitle: "按编码直达常用词句，添加后立即生效", group: "词库" },
-    PageDef { icon: "\u{E946}", title: "关于与维护", subtitle: "版本、快捷键、维护与输入统计", group: "其他" },
+    PageDef { icon: "\u{E946}", title: "关于与维护", subtitle: "版本、引擎、快捷键、维护与统计", group: "其他" },
 ];
 const PAGES_EMOJI: [&str; 9] = ["⌨", "⌨", "🔑", "🎨", "▣", "▤", "📚", "📝", "ⓘ"];
 
@@ -520,6 +520,8 @@ struct App {
     toast: String,
     toast_until: std::time::Instant,
     engine_ready: bool,
+    /// 随包的 librime 版本（启动时直接问 rime.dll，不依赖引擎初始化）
+    librime_version: String,
     dragging_slider: Option<Id>,
     /// 正在拖动滚动条时记下 (轨道顶, 轨道高, 滑块高)，鼠标移动据此换算滚动位置
     scroll_geom: Option<(i32, i32, i32)>,
@@ -810,6 +812,8 @@ impl App {
             toast: String::new(),
             toast_until: std::time::Instant::now(),
             engine_ready: false,
+            librime_version: xunyin_rime::librime_version()
+                .unwrap_or_else(|| "未知".to_string()),
             dragging_slider: None,
             scroll_geom: None,
             dragging_scroll: false,
@@ -4401,7 +4405,29 @@ fn draw_about(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         false,
     );
 
-    sy + sh + app.s(10)
+    // 关于：版本信息铺一整行（塞进左/右栏会打破「维护」与「快捷键」的高度平衡）。
+    // librime 版本在 App::create 里直接问 rime.dll，不依赖引擎是否已经初始化。
+    let ay = sy + sh + gap;
+    let ah = app.card_h_inner(app.s(46));
+    let cy = app.card(dc, x0, ay, w, ah, "关于", "版本与开源组件");
+    let lv = app.librime_version.clone();
+    let about = [
+        ("迅音输入法", env!("CARGO_PKG_VERSION").to_string()),
+        ("输入引擎", format!("librime {lv}")),
+        ("引擎许可", "LGPL-3.0".to_string()),
+    ];
+    let cw = (w - app.s(36)) / about.len() as i32;
+    for (i, (k, v)) in about.iter().enumerate() {
+        let bx = x0 + app.s(18) + i as i32 * cw;
+        let kr = RECT { left: bx, top: cy, right: bx + cw - app.s(8), bottom: cy + app.s(20) };
+        let vr = RECT { left: bx, top: cy + app.s(18), right: bx + cw - app.s(8), bottom: cy + app.s(44) };
+        unsafe {
+            text(dc, kr, k, app.font_small, t.text3, DT_LEFT, true);
+            text(dc, vr, v, app.font_bold, t.text, DT_LEFT, true);
+        }
+    }
+
+    ay + ah + app.s(10)
 }
 #[cfg(test)]
 mod tests {

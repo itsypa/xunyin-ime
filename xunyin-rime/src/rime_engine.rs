@@ -30,6 +30,19 @@ pub fn abi_note() -> Option<String> {
     ABI_NOTE.lock().ok().and_then(|g| g.clone())
 }
 
+/// 直接向 rime.dll 要版本号（如 "1.18.0"），**不需要**初始化引擎。
+///
+/// 给「关于」这类只读展示用：链接了 rime.lib 的进程在启动时就已经加载 rime.dll，
+/// 这里只是取一个静态字符串 —— 不触发部署、不创建会话，也不受引擎初始化状态影响。
+pub fn librime_version() -> Option<String> {
+    let api = unsafe { rime_get_api() };
+    if api.is_null() {
+        return None;
+    }
+    let api = unsafe { &*api };
+    api.get_version.map(|f| unsafe { cstr_to_string(f()) })
+}
+
 /// 读 installation.yaml 里记录的 `rime_version`（librime 上次部署用的版本）。
 /// 文件不存在 / 没有该字段返回 None —— 都当成"需要部署一次"。
 fn recorded_librime_version(user_data_dir: &str) -> Option<String> {
@@ -1020,6 +1033,15 @@ mod tests {
     /// 拿测试锁（前一个测试 panic 过也照样能继续，别让整轮测试跟着挂）。
     fn engine_slot() -> std::sync::MutexGuard<'static, ()> {
         ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 版本号必须不依赖引擎初始化：状态栏/设置中心的「关于」可能在还没建过
+    /// 会话时就要显示它（走 init 既慢又会顺带触发部署）。
+    #[test]
+    fn test_librime_version_available_without_init() {
+        let v = librime_version().expect("rime.dll 应能直接给出 RimeGetVersion");
+        assert!(v.starts_with("1."), "版本号看起来不对：{v}");
+        eprintln!("librime_version = {v}");
     }
 
     /// 端到端验证：初始化引擎 -> 输入拼音 -> 获取候选 -> 上屏

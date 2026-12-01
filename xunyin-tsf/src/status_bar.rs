@@ -37,7 +37,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows_core::{w, PCWSTR};
+use windows_core::{w, HSTRING, PCWSTR};
 
 const WND_CLASS: &str = "Xunyin.StatusBar";
 
@@ -94,6 +94,7 @@ const CMD_CLEAR_LOGS: usize = 1175;
 const CMD_UPDATE: usize = 1176;
 const CMD_RELOAD: usize = 1177;
 const CMD_SKIN_DIR: usize = 1178;
+const CMD_ABOUT: usize = 1179;
 
 const THEME_PRESETS: [(&str, [&str; 8]); 3] = [
     (
@@ -659,7 +660,7 @@ impl StatusBar {
     fn on_click(&self, cell: i32) {
         crate::tsf_log!("status bar click: cell={cell}");
         if cell == CELL_SETTINGS {
-            // 齿轮格 → 主菜单（末项才是「设置…」），对齐 WindInput 的工具栏菜单
+            // 齿轮格 → 主菜单（末尾是「设置…」「关于」），对齐 WindInput 的工具栏菜单
             self.show_menu();
             return;
         }
@@ -758,10 +759,33 @@ impl StatusBar {
         }
     }
 
+    /// 「关于」：弹一个小窗，显示当前进程加载的 **librime 版本**。
+    ///
+    /// 版本直接问 rime.dll（`RimeGetVersion`），不需要先初始化输入法引擎 ——
+    /// 状态栏可能还没建过会话，走引擎初始化既慢又会顺带触发部署。
+    fn show_about(&self) {
+        let librime =
+            xunyin_rime::librime_version().unwrap_or_else(|| "未知（rime.dll 未加载）".into());
+        crate::tsf_log!("status bar: 关于（librime {librime}）");
+        let body = HSTRING::from(format!(
+            "迅音输入法\n\n输入引擎：librime {librime}\n引擎许可：LGPL-3.0（Rime/librime）"
+        ));
+        let title = HSTRING::from("关于迅音输入法");
+        // MB_SETFOREGROUND：从状态栏（无激活窗口）弹窗时别被其它窗口压在后面。
+        unsafe {
+            MessageBoxW(
+                Some(self.hwnd),
+                &body,
+                &title,
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+            );
+        }
+    }
+
     /// 主菜单（点齿轮格或右键弹出）：状态开关 + 方案/主题/候选数/模糊音子菜单 + 维护项。
     ///
     /// 借鉴 WindInput 的工具栏主菜单：设置入口不再直接开窗口，而是先给一个能立刻
-    /// 改常用状态的菜单，最后一项才是「设置…」。
+    /// 改常用状态的菜单，最后才是「设置…」与「关于」。
     fn show_menu(&self) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
@@ -872,6 +896,7 @@ impl StatusBar {
             AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).ok();
             add(menu, MF_STRING, CMD_UPDATE, "查看最新版本");
             add(menu, MF_STRING, CMD_SETTINGS, "设置…");
+            add(menu, MF_STRING, CMD_ABOUT, "关于");
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -892,6 +917,7 @@ impl StatusBar {
                 CMD_PUNCT => self.on_click(CELL_PUNCT),
                 CMD_SYM => crate::symbol_panel::toggle(),
                 CMD_SETTINGS => self.open_settings(),
+                CMD_ABOUT => self.show_about(),
                 CMD_LEARN => self.menu_toggle_learn(),
                 CMD_STATUSBAR => self.menu_toggle_status_bar(),
                 CMD_REDEPLOY => {
