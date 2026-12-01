@@ -30,6 +30,26 @@ pub fn abi_note() -> Option<String> {
     ABI_NOTE.lock().ok().and_then(|g| g.clone())
 }
 
+/// 读 installation.yaml 里记录的 `rime_version`（librime 上次部署用的版本）。
+/// 文件不存在 / 没有该字段返回 None —— 都当成"需要部署一次"。
+fn recorded_librime_version(user_data_dir: &str) -> Option<String> {
+    let text = std::fs::read_to_string(
+        std::path::Path::new(user_data_dir).join("installation.yaml"),
+    )
+    .ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("rime_version:") else {
+            continue;
+        };
+        let v = rest.trim().trim_matches('"').trim_matches('\'').trim();
+        if !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
 fn check_abi<'a>(what: &str, reported_data_size: c_int, declared: usize) -> bool {
     let reported = reported_data_size.max(0) as usize + 4;
     if reported > declared {
@@ -290,6 +310,27 @@ impl RimeEngine {
             }
         }
 
+        // rime.dll 换版本后必须重建一次索引：新版本可能读不了旧格式的派生文件。
+        // 真实案例：1.18.0 把 prism 格式从 4.0 升到 5.0，旧 build/*.prism.bin
+        // 直接加载失败，而 librime 自己**不会**因此重建（它只看词表有没有改），
+        // 结果就是老用户升级后一个字都打不出来。
+        //
+        // librime 每次部署都会把当前版本写进 installation.yaml 的 rime_version；
+        // 拿它和 rime.dll 的版本比，不一致（或首次安装没有这个文件）就先起一次
+        // 完整部署。部署在后台线程跑，调用方照旧用 is_maintenance_mode() 等它结束。
+        let current_version = api_ref
+            .get_version
+            .map(|f| unsafe { cstr_to_string(f()) })
+            .unwrap_or_default();
+        let recorded_version = recorded_librime_version(user_data_dir);
+        if !current_version.is_empty()
+            && recorded_version.as_deref() != Some(current_version.as_str())
+        {
+            if let Some(start_maintenance) = api_ref.start_maintenance {
+                unsafe { start_maintenance(1) };
+            }
+        }
+
         Ok(Self {
             api,
             session: None,
@@ -365,7 +406,9 @@ impl RimeEngine {
     pub fn deploy_only(shared_data_dir: &str, user_data_dir: &str) -> bool {
         match Self::init(shared_data_dir, user_data_dir, "xunyin-svc-deploy") {
             Ok(mut e) => {
-                let started = e.deploy_full();
+                // init 发现 rime.dll 换过版本时会自己起一次部署，这时 deploy_full
+                // 只会多排几个任务（后台线程已在跑），不能把 false 当成失败。
+                let started = e.deploy_full() || e.is_maintenance_mode();
                 let done = e.wait_deploy(180_000);
                 e.finalize();
                 started && done
@@ -392,7 +435,8 @@ impl RimeEngine {
 
     /// 同步用户词典到 sync 目录（导出为 .txt 文本格式）。
     /// librime 会把用户词库写入 ${sync_dir}/用户ID/ 下。
-    /// 注：librime 1.17 的 RimeApi 该字段为 null，实际同步由 lib.rs 手动实现。
+    /// 注：`RimeSyncUserData` 已标记 deprecated，且它会先 CleanupAllSessions 再起维护
+    /// 线程（会踢掉正在输入的会话），本项目不用它 —— 实际同步由 native 侧手动实现。
     #[allow(dead_code)]
     pub fn sync_user_data(&self) -> bool {
         if !self.initialized {
@@ -602,6 +646,41 @@ impl RimeEngine {
         };
         unsafe { free(&mut ctx) };
         Some(snapshot)
+    }
+
+    /// 当前高亮候选的"上屏预览"（librime 1.18.0 新增的 `RimeCandidatePreview`）。
+    ///
+    /// 返回三段文本：候选**前面**已经选定的片段、**当前高亮候选**本身、以及候选
+    /// **后面**还没处理的输入。界面上要做"行内预览"（像搜狗那样把要上屏的字直接
+    /// 显示在拼音串里）时，用 `selected` 高亮、其余两段按普通颜色画即可。
+    ///
+    /// 老版本 rime.dll 没有这个接口（函数表尾部成员不存在），返回 `None`；
+    /// 调用方必须按"可选"处理，不能当成失败。
+    pub fn candidate_preview(&self) -> Option<RimeCandidatePreviewSnapshot> {
+        let id = self.session?;
+        if id == 0 {
+            return None;
+        }
+        let api = unsafe { &*self.api };
+        if !api_has_member(api, std::mem::offset_of!(RimeApi, get_candidate_preview)) {
+            return None;
+        }
+        let (get, free) = (api.get_candidate_preview?, api.free_candidate_preview?);
+        let mut preview = RimeCandidatePreview {
+            data_size: preview_data_size(),
+            text_before_selection: std::ptr::null_mut(),
+            selected_text: std::ptr::null_mut(),
+            text_after_selection: std::ptr::null_mut(),
+        };
+        let ok = unsafe { get(id, &mut preview) } != 0;
+        let snapshot = ok.then(|| RimeCandidatePreviewSnapshot {
+            before: unsafe { cstr_to_string_owned(preview.text_before_selection) },
+            selected: unsafe { cstr_to_string_owned(preview.selected_text) },
+            after: unsafe { cstr_to_string_owned(preview.text_after_selection) },
+        });
+        // 三个字符串都归 librime 所有，无论成功与否都要还回去。
+        unsafe { free(&mut preview) };
+        snapshot
     }
 
     /// 获取状态（schema 名、ascii 模式、全角等）。
@@ -896,6 +975,28 @@ pub struct RimeContextSnapshot {
     pub cursor_pos: usize,
 }
 
+/// 当前高亮候选的上屏预览，按"候选前 / 候选本身 / 候选后"切开。
+/// 三段拼起来就是现在按空格会写进应用的完整文本。
+#[derive(Debug, Clone, Serialize)]
+pub struct RimeCandidatePreviewSnapshot {
+    pub before: String,
+    pub selected: String,
+    pub after: String,
+}
+
+impl RimeCandidatePreviewSnapshot {
+    /// 拼回完整的上屏文本（相当于 `get_context().commit_preview`）。
+    pub fn full_text(&self) -> String {
+        let mut s = String::with_capacity(
+            self.before.len() + self.selected.len() + self.after.len(),
+        );
+        s.push_str(&self.before);
+        s.push_str(&self.selected);
+        s.push_str(&self.after);
+        s
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RimeStatusSnapshot {
     pub schema_id: String,
@@ -977,6 +1078,21 @@ mod tests {
             ctx.candidates.iter().map(|c| c.text.clone()).collect::<Vec<_>>()
         );
         eprintln!("preedit={} candidates={:?}", ctx.preedit, ctx.candidates);
+
+        // 1.18 的候选预览：高亮候选就是「你好」，三段拼起来等于 commit_text_preview。
+        // 老版本 rime.dll 没有这个接口时返回 None，跳过即可。
+        if let Some(preview) = engine.candidate_preview() {
+            assert_eq!(preview.selected, "你好", "候选预览没有指向高亮候选");
+            assert_eq!(
+                preview.full_text(),
+                ctx.commit_preview,
+                "预览三段与 commit_text_preview 应一致"
+            );
+            eprintln!(
+                "preview: before={:?} selected={:?} after={:?}",
+                preview.before, preview.selected, preview.after
+            );
+        }
 
         // 用数字键 '1' 选第一个候选（真实按键流，验证 recognizer 不吞数字键）
         let consumed = engine.process_key('1' as i32, 0);

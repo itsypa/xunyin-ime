@@ -5,9 +5,13 @@
 ## Rime / librime
 
 - 项目：[Rime/librime](https://github.com/rime/librime)
+- 版本：**1.18.0**（2026-11-25 发布；取自上游 Release 的 Windows-msvc x64/x86 预编译包）
+- 升级：`tools/update-librime.ps1 -Version <x.y.z>`（只换二进制与头文件，不动词库数据）
 - 许可：LGPL-3.0（运行时以独立 DLL 形式分发）
 - 说明：`xunyin-ime/rime/rime.dll`（x64）与 `xunyin-ime/rime-x86/rime.dll`（x86）
   为 librime 构建产物，安装后分别位于 `tsf\` 与 `tsf-x86\`（与同架构的 TSF DLL 同目录）。
+  升级时同步替换同目录的 `rime.lib`、`rime_api*.h`、`rime_levers_api.h` 与
+  `rime_dict_manager.exe`。
 
 ## Rime 词库数据
 

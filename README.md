@@ -102,6 +102,9 @@ cargo test --lib -- preedit:: keycode:: config:: quick_input:: stats::   # 跳�
 数据目录 `%APPDATA%\com.xunyin.ime\`：`config.json`、`stats.json`、`custom_phrase.txt`（自定义短语）、
 `import_dict.txt`（导入的词库）、`skins\`、`logs\`、`reload.request`（重载标记）。
 
+- **从旧版本升级**：新版 `rime.dll` 与 `installation.yaml` 里记录的 `rime_version` 不一致时，
+  首次启动会自动完整部署一次（重建索引；期间按键照常放行给应用），完成后即可正常输入。
+
 - **日志**：默认不记用户输入（只记长度/数量）。排查输入问题：`New-Item "$env:APPDATA\com.xunyin.ime\log-input" -Force`
   （5 秒内生效），或设 `XUNYIN_LOG_INPUT=1`。日志在 `logs\tsf.log`（宿主 DLL）与 `logs\svc.log`（服务）。
 - 设置中心「关于与维护」→ **备份与诊断**：导出诊断包、导出/导入全部设置、恢复内置皮肤；
@@ -124,7 +127,7 @@ TSF/服务与设置中心 → 打包 x64 安装包与便携 zip → 发布 Relea
 
 ## 第三方
 
-- [Rime/librime](https://github.com/rime/librime)（LGPL）与内置 Rime 词库数据，见
+- [Rime/librime](https://github.com/rime/librime) 1.18.0（LGPL）与内置 Rime 词库数据，见
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - 安装器派生自 [huanfeng/wind-installer](https://github.com/huanfeng/wind-installer)，本地改动见
   [installer/PATCHES.md](installer/PATCHES.md)。

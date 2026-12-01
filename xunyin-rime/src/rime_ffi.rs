@@ -13,17 +13,22 @@ pub type RimeSessionId = usize;
 pub type Bool = i32;
 
 /// 说明：librime 往调用方给的结构体里写数据时，**按它自己的 sizeof 写**，
-/// 不会按我们声明的结构体大小裁剪。这个 rime.dll（RimeGetVersion = 1.17.0）实测：
-///   * sizeof(RimeContext) = 92 字节（本文件按 rime_api.h 定义出来只有 88）
-///   * sizeof(RimeStatus)  = 60 字节（本文件是 56）
-/// 也就是说，头文件定义比 DLL 少 4 字节 —— 每次 RimeGetContext 都会往调用方栈上多写
-/// 4 字节，症状是"随机 0xC0000005、指针低 32 位被清零"（排查了很久的真凶）。
+/// 不会按我们声明的结构体大小裁剪。历史上（早期的 librime 构建）实测过
+/// `sizeof(RimeContext)` 比 rime_api.h 大 4 字节，症状是"随机 0xC0000005、
+/// 指针低 32 位被清零"（排查了很久的真凶）。
+///
+/// librime 1.18.0 实测（`runtime_probe` 的 ABI 自检，由它回写的 data_size 反推）：
+///   * `sizeof(RimeApi)`     = 808（与随包头文件一致，我们对齐到 808）
+///   * `sizeof(RimeContext)` = 92（随包头文件算出来是 88，仍多 4 字节）
+///   * `sizeof(RimeStatus)`  = 56（与头文件一致）
+/// 也就是说**头文件仍然比 DLL 少 4 字节**，尾部余量不能省。
 ///
 /// 因此下面这些"由 librime 填充"的结构体统一在尾部加 `_reserved` 余量：
-///   * 字段偏移与本文件一致（前面的字段位置是对的，实测校验过）；
-///   * 尾部余量保证 librime 多写几字节也只是写进余量里，不会写坏调用方的栈；
+///   * 字段偏移与本文件一致；
+///   * 尾部余量保证 librime 多写的字节只落进余量，不会写坏调用方的栈；
 ///   * 传给 librime 的 data_size 用 `offset_of!(T, _reserved)`，即"最后一个真实字段
 ///     的结束位置"，与 rime_api.h 里 RIME_STRUCT_INIT 的口径一致（sizeof - 4）。
+///   * `check_abi` 会在每次 get_context/get_status 后比对，余量不够时写 ABI_NOTE。
 
 /// librime 引擎是全局单例，其 API 函数指针表是线程安全的（内部有锁）。
 /// 这里显式声明 Send/Sync，使 RimeApi 可放入共享状态。
@@ -90,8 +95,20 @@ pub struct RimeContext {
     pub menu: RimeMenu,
     pub commit_text_preview: *mut c_char,
     pub select_labels: *mut *mut c_char,
-    /// 尾部余量（见文件头说明）：librime 1.17 在这里还有 4 字节字段。
+    /// 尾部余量（见文件头说明）：1.18.0 实测 DLL 的 sizeof(RimeContext)=92，
+    /// 比头文件算出来的 88 多 4 字节。
     pub _reserved: [u8; 40],
+}
+
+/// 1.18.0 新增：当前高亮候选的"上屏预览"，按已选片段切成三段。
+/// 与 rime_api.h 中 rime_candidate_preview_t 一致（x64 32 字节 / x86 16 字节），
+/// 三个字符串都由 librime 分配，必须用 `free_candidate_preview` 释放。
+#[repr(C)]
+pub struct RimeCandidatePreview {
+    pub data_size: c_int,
+    pub text_before_selection: *mut c_char,
+    pub selected_text: *mut c_char,
+    pub text_after_selection: *mut c_char,
 }
 
 #[repr(C)]
@@ -106,7 +123,8 @@ pub struct RimeStatus {
     pub is_simplified: Bool,
     pub is_traditional: Bool,
     pub is_ascii_punct: Bool,
-    /// 尾部余量（见文件头说明）：librime 1.17 在这里还有 8 字节字段。
+    /// 尾部余量（见文件头说明）：1.18.0 实测 DLL 的 sizeof(RimeStatus)=56，
+    /// 与头文件一致；余量留给上游后续加字段。
     pub _reserved: [u8; 16],
 }
 
@@ -284,6 +302,11 @@ pub struct RimeApi {
     pub highlight_candidate: Option<unsafe extern "C" fn(RimeSessionId, usize) -> Bool>,
     pub highlight_candidate_on_current_page: Option<unsafe extern "C" fn(RimeSessionId, usize) -> Bool>,
     pub change_page: Option<unsafe extern "C" fn(RimeSessionId, Bool) -> Bool>,
+    // 1.18.0 新增（函数表尾部）：候选上屏预览。老版本 DLL 没有这两个成员，
+    // 调用前必须用 api_has_member 检查。
+    pub get_candidate_preview:
+        Option<unsafe extern "C" fn(RimeSessionId, *mut RimeCandidatePreview) -> Bool>,
+    pub free_candidate_preview: Option<unsafe extern "C" fn(*mut RimeCandidatePreview) -> Bool>,
 }
 
 /// librime 的通知回调：`(context, session_id, message_type, message_value)`。
@@ -304,6 +327,21 @@ pub const fn status_data_size() -> c_int {
 }
 pub const fn commit_data_size() -> c_int {
     std::mem::offset_of!(RimeCommit, _reserved) as c_int
+}
+/// RimeCandidatePreview 没有 `_reserved`，结构体与头文件逐字段一致，
+/// 因此 data_size 就是 `sizeof - sizeof(data_size)`（RIME_STRUCT_INIT 的口径）。
+pub const fn preview_data_size() -> c_int {
+    (std::mem::size_of::<RimeCandidatePreview>() - std::mem::size_of::<c_int>()) as c_int
+}
+
+/// librime 的 `RIME_STRUCT_HAS_MEMBER`：按 DLL 自己回报的 data_size 判断
+/// `RimeApi` 里某个成员在当前版本是否存在。
+///
+/// 1.18.0 的新接口（候选预览）加在函数表**尾部**；老 DLL 的函数表更短，
+/// 直接按我们的结构体去读就越界了 —— 读出来的是随机地址，调用必崩。
+pub fn api_has_member(api: &RimeApi, member_offset: usize) -> bool {
+    api.data_size > 0
+        && (api.data_size as usize + std::mem::size_of::<c_int>()) > member_offset
 }
 
 /// 从 C 字符串指针转为 Rust String（空指针返回空串）

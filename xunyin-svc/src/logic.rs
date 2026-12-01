@@ -93,9 +93,9 @@ impl Logic {
                     // 不一致会导致 librime 越界写我们的结构体 → 堆损坏 → 下次分配时
                     // 0xC0000005（本轮崩溃的表现正是这样）。
                     crate::log(format!(
-                        "ABI 自检：api_version={:?} api_data_size={:?} sizeof(RimeApi)={} sizeof(RimeContext)={} sizeof(RimeStatus)={}",
+                        "ABI 自检：api_version={:?} librime sizeof(RimeApi)={} 我方 sizeof(RimeApi)={} sizeof(RimeContext)={} sizeof(RimeStatus)={}",
                         e.api_version(),
-                        e.api_data_size(),
+                        e.api_data_size() + 4,
                         std::mem::size_of::<xunyin_rime::rime_ffi::RimeApi>(),
                         std::mem::size_of::<xunyin_rime::rime_ffi::RimeContext>(),
                         std::mem::size_of::<xunyin_rime::rime_ffi::RimeStatus>(),

@@ -25,7 +25,9 @@ pub mod svc_proto;
 pub mod web_mode;
 
 pub use config::{XunyinConfig, load_config, save_config, user_data_dir};
-pub use rime_engine::{Candidate, RimeContextSnapshot, RimeEngine, RimeStatusSnapshot};
+pub use rime_engine::{
+    Candidate, RimeCandidatePreviewSnapshot, RimeContextSnapshot, RimeEngine, RimeStatusSnapshot,
+};
 pub use rime_ffi::{
     kRimeModifierAlt, kRimeModifierCaps, kRimeModifierControl, kRimeModifierRelease,
     kRimeModifierShift,

@@ -64,9 +64,9 @@ fn main() {
     }
     println!("maintenance_mode={}", engine.is_maintenance_mode());
     println!(
-        "api_version={:?} api_data_size={} (expected RimeApi struct size {})",
+        "api_version={:?} librime sizeof(RimeApi)={} 我方 sizeof(RimeApi)={}",
         engine.api_version(),
-        engine.api_data_size(),
+        engine.api_data_size() + 4,
         std::mem::size_of::<xunyin_rime::rime_ffi::RimeApi>()
     );
     let schemas = engine.get_schema_list();
@@ -93,11 +93,28 @@ fn main() {
                     .map(|c| c.text.clone())
                     .collect::<Vec<_>>()
             );
+            // librime 1.18.0 的候选预览：三段拼起来应等于 commit_preview。
+            match engine.candidate_preview() {
+                Some(p) => println!(
+                    "{input}: preview before={:?} selected={:?} after={:?} full={:?} (commit_preview={:?})",
+                    p.before,
+                    p.selected,
+                    p.after,
+                    p.full_text(),
+                    ctx.commit_preview
+                ),
+                None => println!("{input}: preview 接口不可用（老版本 rime.dll？）"),
+            }
         } else {
             println!("{input}: no context");
         }
         engine.clear_composition();
     }
+
+    // 结构体 ABI 自检（此时已有会话）。librime 回写 data_size 的 +4 就是它自己的
+    // sizeof；比我们声明的大就说明该在 rime_ffi.rs 里补 _reserved 余量。
+    println!("context ABI: {}", engine.probe_context_size());
+    println!("status ABI: {}", engine.probe_status_size());
 
     // 方向键移动光标验证：输入 nihao 后按两次 KP_Left（逐字符），
     // 应看到 cursor_pos 每次只前移 1 个字符。

@@ -60,6 +60,19 @@ fn main() {
     assert_eq!(page1.page_no, 1, "没有翻到第 2 页，换一个候选更多的 PROBE_INPUT");
     let want = page1.candidates[0].text.clone();
 
+    // 1.18 的候选预览：翻页后高亮候选（页内第 0 个）必须就是 want。
+    // 预览和 get_context 走的是同一份高亮状态，但预览多给了"候选前/后"的切分，
+    // 顺手验证新接口在翻页后仍然指向当前页的候选。
+    if let Some(preview) = engine.candidate_preview() {
+        println!(
+            "preview: before={:?} selected={:?} after={:?}",
+            preview.before, preview.selected, preview.after
+        );
+        assert_eq!(preview.selected, want, "候选预览指向的不是当前页高亮的候选");
+    } else {
+        println!("preview 接口不可用（老版本 rime.dll？）");
+    }
+
     // 旧接口（全局下标）：页内 0 会被当成全局 0
     type_input(&mut engine);
     let _ = engine.process_key(0xFF56, 0);
