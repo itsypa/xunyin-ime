@@ -80,11 +80,10 @@ const CMD_WIDTH: usize = 1002;
 const CMD_PUNCT: usize = 1003;
 const CMD_SETTINGS: usize = 1005;
 const CMD_SYM: usize = 1007;
-// 齿轮主菜单新增项（借鉴 WindInput 的工具栏主菜单：状态开关 + 方案/主题/候选数/模糊音子菜单 + 维护）
+// 齿轮主菜单新增项（借鉴 WindInput 的工具栏主菜单：状态开关 + 方案/主题/候选数子菜单 + 维护）
 const CMD_SCHEMA_BASE: usize = 1100; // +0..3
 const CMD_THEME_BASE: usize = 1110; // +0..2
 const CMD_PAGE_BASE: usize = 1120; // +0..7 对应 3..10
-const CMD_FUZZY_BASE: usize = 1140; // +0..N
 const CMD_LEARN: usize = 1170;
 const CMD_STATUSBAR: usize = 1171;
 const CMD_REDEPLOY: usize = 1172;
@@ -782,7 +781,7 @@ impl StatusBar {
         }
     }
 
-    /// 主菜单（点齿轮格或右键弹出）：状态开关 + 方案/主题/候选数/模糊音子菜单 + 维护项。
+    /// 主菜单（点齿轮格或右键弹出）：状态开关 + 方案/主题/候选数子菜单 + 维护项。
     ///
     /// 借鉴 WindInput 的工具栏主菜单：设置入口不再直接开窗口，而是先给一个能立刻
     /// 改常用状态的菜单，最后才是「设置…」与「关于」。
@@ -835,18 +834,6 @@ impl StatusBar {
                     );
                 }
                 AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, w!("每页候选数")).ok();
-            }
-            // 模糊音
-            if let Ok(sub) = CreatePopupMenu() {
-                for (i, (gid, label, _)) in xunyin_rime::config::FUZZY_GROUPS.iter().enumerate() {
-                    add(
-                        sub,
-                        MF_STRING | check(cfg.input.fuzzy.iter().any(|f| f == gid)),
-                        CMD_FUZZY_BASE + i,
-                        label,
-                    );
-                }
-                AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, w!("模糊音")).ok();
             }
             // 主题
             if let Ok(sub) = CreatePopupMenu() {
@@ -950,17 +937,12 @@ impl StatusBar {
                 id if id >= CMD_PAGE_BASE && id < CMD_PAGE_BASE + 8 => {
                     self.menu_set_page_size(3 + (id - CMD_PAGE_BASE) as u32)
                 }
-                id if id >= CMD_FUZZY_BASE
-                    && id < CMD_FUZZY_BASE + xunyin_rime::config::FUZZY_GROUPS.len() =>
-                {
-                    self.menu_toggle_fuzzy(id - CMD_FUZZY_BASE)
-                }
                 _ => {}
             }
         }
     }
 
-    // ---- 菜单动作：写配置 + 立刻生效（模糊音/候选数/自学习需要重建索引）----
+    // ---- 菜单动作：写配置 + 立刻生效（候选来源/候选数/自学习需要重建索引）----
 
     fn menu_save(&self, cfg: &xunyin_rime::config::XunyinConfig) {
         let _ = xunyin_rime::config::save_config(cfg);
@@ -1020,22 +1002,6 @@ impl StatusBar {
         let _ = xunyin_rime::config::save_config(&cfg);
         write_page_size(n);
         self.menu_redeploy("每页候选数");
-    }
-
-    fn menu_toggle_fuzzy(&self, i: usize) {
-        let Some((gid, label, _)) = xunyin_rime::config::FUZZY_GROUPS.get(i) else {
-            return;
-        };
-        let mut cfg = xunyin_rime::config::load_config();
-        if let Some(pos) = cfg.input.fuzzy.iter().position(|f| f == gid) {
-            cfg.input.fuzzy.remove(pos);
-        } else {
-            cfg.input.fuzzy.push((*gid).to_string());
-        }
-        let _ = xunyin_rime::config::save_config(&cfg);
-        write_schema_patch(&cfg);
-        crate::tsf_log!("status bar menu: 模糊音 {label} -> 重建索引");
-        self.menu_redeploy("模糊音");
     }
 
     fn menu_toggle_learn(&self) {
@@ -1116,38 +1082,18 @@ fn write_page_size(n: u32) {
     );
 }
 
-/// 模糊音 / 自学习写入 `<schema>.custom.yaml`（与设置中心同一套逻辑）。
+/// 自学习 / 候选来源写入 `<schema>.custom.yaml`（与设置中心同一套逻辑）。
+///
+/// 写在共享 crate 里；这里只负责"改完立刻生效"（重建索引）。口音功能移除后，
+/// 这个补丁文件不再承载任何读音规则，旧版本留下的模糊音补丁会被它顺手删掉。
 fn write_schema_patch(cfg: &xunyin_rime::config::XunyinConfig) {
-    let Some(dll_dir) = module_dir() else { return };
-    let mut shared = None;
-    let mut cur = Some(dll_dir);
-    for _ in 0..6 {
-        let Some(d) = cur else { break };
-        let cand = d.join("rime").join("data");
-        if cand.join("default.yaml").exists() {
-            shared = Some(cand);
-            break;
-        }
-        cur = d.parent().map(|p| p.to_path_buf());
-    }
-    let Some(shared) = shared else { return };
-    let dir = xunyin_rime::config::user_data_dir();
-    let sid = cfg.input.schema.trim();
-    if sid.is_empty() {
-        return;
-    }
-    let file = dir.join(format!("{sid}.custom.yaml"));
-    let base = xunyin_rime::config::read_schema_algebra(&shared.join(format!("{sid}.schema.yaml")));
-    match cfg.input.schema_patch_yaml(&base) {
-        Some(text) => {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(&file, text);
-        }
-        None => {
-            if file.exists() {
-                let _ = std::fs::remove_file(&file);
+    match xunyin_rime::config::sync_schema_patch(cfg) {
+        Ok(changed) => {
+            if changed {
+                crate::tsf_log!("status bar menu: 方案补丁已按配置重写");
             }
         }
+        Err(e) => crate::tsf_log!("status bar menu: 方案补丁写入失败 {e}"),
     }
 }
 

@@ -182,13 +182,21 @@ pub fn reload(with_deploy: bool) -> bool {
     if with_deploy {
         // 1) 收录新装方案：拷进数据目录的 *.schema.yaml 不写进 schema_list 不会生效
         let (shared, user) = data_dirs();
-        let page_size = xunyin_rime::config::load_config().input.page_size;
+        let cfg = xunyin_rime::config::load_config();
+        let page_size = cfg.input.page_size;
         match xunyin_rime::schema_list::sync_default_patch(&shared, &user, page_size) {
             Ok(true) => crate::tsf_log!("engine reload: default.custom.yaml 已收录新方案"),
             Ok(false) => {}
             Err(e) => crate::tsf_log!("engine reload: 方案清单更新失败 {e}"),
         }
-        // 2) 完整检查式部署（会编译新方案 / 新词库）
+        // 2) 方案补丁与配置对齐：旧版本留下的口音补丁等要在这里一并清掉，
+        //    否则点一次「重新部署」只是把旧规则重新编译一遍。
+        match xunyin_rime::config::sync_schema_patch(&cfg) {
+            Ok(true) => crate::tsf_log!("engine reload: 方案补丁已按配置修正"),
+            Ok(false) => {}
+            Err(e) => crate::tsf_log!("engine reload: 方案补丁同步失败 {e}"),
+        }
+        // 3) 完整检查式部署（会编译新方案 / 新词库）
         if guard.is_initialized() {
             let started = guard.deploy_full();
             crate::tsf_log!("engine reload: deploy() -> {started}");

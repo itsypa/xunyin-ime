@@ -271,7 +271,14 @@ impl TextService_Impl {
         };
         if let Ok(mut st) = self.shared.lock() {
             st.overlay = candidates[..n_overlay].to_vec();
-            st.cand_map = (n_overlay..candidates.len()).collect();
+            // 映射用服务给的那份：删词黑名单过滤过候选后，显示下标和 Rime 下标不再
+            // 一一对应。服务不可用时本地兜底选词就靠它，自己按恒等映射猜会选到旁边的词。
+            let expect = candidates.len().saturating_sub(n_overlay);
+            st.cand_map = if r.cand_map.len() == expect {
+                r.cand_map.clone()
+            } else {
+                (n_overlay..candidates.len()).collect()
+            };
         }
         // 上屏后还带候选 = 联想窗：没有组合串，要让它在提交完成后继续停留一会儿。
         let pinned = !commit.is_empty() && !candidates.is_empty();
@@ -369,6 +376,8 @@ impl TextService_Impl {
     fn clear_overlay(&self) {
         if let Ok(mut st) = self.shared.lock() {
             st.overlay.clear();
+            // 映射跟着候选一起失效，别让下一次本地兜底选词按上一屏的下标去选
+            st.cand_map.clear();
         }
     }
 
@@ -477,6 +486,7 @@ impl TextService_Impl {
         if let Ok(mut st) = self.shared.lock() {
             st.v_mode = None;
             st.overlay.clear();
+            st.cand_map.clear();
         }
     }
 
@@ -541,10 +551,23 @@ impl TextService_Impl {
         let mut commit = String::new();
         if let Some(arc) = engine::ensure_engine() {
             if let Ok(mut e) = arc.lock() {
+                // 先记下选中的那一条：部分选词时要拿它的文本上屏
+                let picked = e
+                    .get_context()
+                    .and_then(|c| c.candidates.get(rime_idx).map(|x| x.text.clone()));
                 // 页内下标 → librime 的「当前页选词」接口。用全局的
                 // select_candidate 在翻页后会选到第一页的词。
                 if e.select_candidate_on_current_page(rime_idx) {
                     commit = e.get_commit_text();
+                    // 部分选词（候选只覆盖输入的一部分）：librime 把选中的字留在
+                    // 组合串里（"纯zai"），再按一次空格就会把后面的字一起上屏。
+                    // 只上屏用户选的那一条，剩下的拼音丢掉。
+                    if commit.is_empty() && e.is_composing() {
+                        if let Some(text) = picked {
+                            commit = text;
+                            e.clear_composition();
+                        }
+                    }
                 }
             }
         }

@@ -18,7 +18,7 @@ pub fn pipe_name() -> String {
 pub const PROTO: u32 = 1;
 /// 期望的服务构建标记。**改服务代码后把它 + xunyin-svc 的 SVC_TAG 一起改**，
 /// 运行中的 DLL 就会自动换用新服务（不用重开任何应用）。
-pub const SVC_TAG: &str = "20261201-1";
+pub const SVC_TAG: &str = "20261201-3";
 
 /// 服务对一次操作的回答。**DLL 与 xunyin-svc 共用这一个定义**，避免两边字段写歪。
 ///
@@ -43,6 +43,10 @@ pub struct Reply {
     pub page_size: usize,
     /// 叠加候选个数（点击换算用）
     pub overlay_len: usize,
+    /// 显示下标 → Rime 页内下标（去掉叠加候选之后的下标；黑名单过滤会改变顺序）。
+    /// 长度 = `candidates.len() - overlay_len`；DLL 本地兜底选词靠它，不能自己按
+    /// 恒等映射猜（删过词的候选表顺序和 Rime 的不一样）。
+    pub cand_map: Vec<usize>,
     /// 状态栏：中文/英文、半角/全角、中文标点/英文标点
     pub ascii: bool,
     pub full: bool,

@@ -940,6 +940,7 @@ impl CandidateWindow {
                 if let Ok(mut st) = shared.lock() {
                     st.overlay.clear();
                     st.v_mode = None;
+                    st.cand_map.clear();
                 }
                 schedule_commit(&shared, r.commit);
                 return;
@@ -957,6 +958,7 @@ impl CandidateWindow {
             if let Ok(mut st) = shared.lock() {
                 st.overlay.clear();
                 st.v_mode = None;
+                st.cand_map.clear();
             }
             if let Some(arc) = engine::ensure_engine() {
                 if let Ok(mut e) = arc.lock() {
@@ -975,10 +977,22 @@ impl CandidateWindow {
         let mut commit = String::new();
         if let Some(eng) = engine::ensure_engine() {
             if let Ok(mut e) = eng.lock() {
+                // 先记下选中的那一条：部分选词（候选只覆盖输入的一部分）时
+                // librime 会把选中的字留在组合串里，下一次空格会连带把后面的字
+                // 上屏。这里只上屏用户点的那一条。
+                let picked = e
+                    .get_context()
+                    .and_then(|c| c.candidates.get(index).map(|x| x.text.clone()));
                 // 显示下标是**当前页**内的下标：必须用「当前页选词」接口，
                 // 用全局的 select_candidate 在翻页后会选到第一页的词。
                 if e.select_candidate_on_current_page(index) {
                     commit = e.get_commit_text();
+                    if commit.is_empty() && e.is_composing() {
+                        if let Some(text) = picked {
+                            commit = text;
+                            e.clear_composition();
+                        }
+                    }
                 }
             }
         }

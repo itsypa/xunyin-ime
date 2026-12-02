@@ -66,9 +66,37 @@ impl Logic {
     /// 引擎懒初始化（首次按键时）。
     fn engine(&mut self) -> Option<&mut RimeEngine> {
         if self.engine.is_none() {
+            if self.redeploying {
+                return None;
+            }
             let (shared, user) = data_dirs();
             if std::fs::create_dir_all(&user).is_err() {
                 return None;
+            }
+            // 方案补丁（自学习 / 候选来源）必须和 config.json 一致。
+            // 以前只有「保存设置」会写它：配置在别处被重置/导入覆盖、或旧版本遗留时，
+            // 补丁就停在旧状态（比如早已移除的口音规则还留在文件里，`ni` 能打出 `li`
+            // 的字）。这里启动时自检一次：不一致就写回/删掉，并重建索引让它立刻生效。
+            let cfg = xunyin_rime::config::load_config();
+            let patch_changed = match xunyin_rime::config::sync_schema_patch(&cfg) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    crate::log(format!("方案补丁同步失败：{e}"));
+                    false
+                }
+            };
+            if patch_changed {
+                // 旧索引已经和配置对不上：跳过"先建一个旧引擎"，直接走重建流程，
+                // 重建期间按键照旧放行给宿主（与手动「重新部署」同一条路径）。
+                crate::log("方案补丁与配置不一致：已按配置修正，开始重建索引");
+                if let Some((shared, user)) = self.begin_redeploy() {
+                    std::thread::spawn(move || {
+                        let ok = Logic::deploy_redeploy(&shared, &user);
+                        crate::with_logic(|l| l.finish_redeploy());
+                        crate::log(format!("方案补丁重建索引结束（{ok}）"));
+                    });
+                    return None;
+                }
             }
             match RimeEngine::init(
                 &shared.to_string_lossy(),
@@ -337,12 +365,27 @@ impl Logic {
         }
         let disp = display_index - self.overlay.len();
         let rime_idx = self.cand_map.get(disp).copied().unwrap_or(disp);
+        // 先记下要被选中的那一条：部分选词（候选只覆盖输入的一部分）时要用它的文本上屏
+        let picked = self
+            .engine()
+            .and_then(|e| e.get_context())
+            .and_then(|c| c.candidates.get(rime_idx).map(|x| x.text.clone()));
         let mut commit = String::new();
         if let Some(e) = self.engine() {
             // 必须选「当前页」：ime 侧给的永远是页内下标，librime 的
             // select_candidate 却是跨页全局下标，翻页后会选到第一页的词。
             if e.select_candidate_on_current_page(rime_idx) {
                 commit = e.get_commit_text();
+                let (text, drop_rest) = resolve_pick(commit, e.is_composing(), picked.clone());
+                commit = text;
+                if drop_rest {
+                    // 部分选词：选中的候选只覆盖输入的一部分（例如 `cunzai` 里选「纯」）。
+                    // librime 会把选中的字留在组合串里（"纯zai"）等用户继续选剩下的，
+                    // 于是下一次空格/数字会把后面的字一起上屏 —— 用户看到的就是
+                    // 「选第一个字，把后面的字也带上了」。按输入法的通行做法：选了哪条
+                    // 就只上屏哪条，没选中的剩余拼音丢掉。
+                    e.clear_composition();
+                }
             }
         }
         if !commit.is_empty() {
@@ -500,6 +543,14 @@ impl Logic {
         if self.redeploying {
             return None;
         }
+        // 重建索引前先让方案补丁与配置一致：手动「重新部署」也要能把旧版本留下的
+        // 补丁（比如早已移除的口音规则）一并清掉，而不是把旧规则再编译一遍。
+        let cfg = xunyin_rime::config::load_config();
+        match xunyin_rime::config::sync_schema_patch(&cfg) {
+            Ok(true) => crate::log("重建索引前已按配置修正方案补丁"),
+            Ok(false) => {}
+            Err(e) => crate::log(format!("重建索引前同步方案补丁失败：{e}")),
+        }
         sync_scheme_list();
         if let Some(e) = self.engine.as_mut() {
             e.finalize();
@@ -590,6 +641,9 @@ impl Logic {
     fn cancel_overlay(&mut self) {
         self.overlay.clear();
         self.overlay_comments.clear();
+        // 映射跟着候选一起失效：留着旧的「显示下标 → Rime 下标」，下一次点击/数字键
+        // 会按上一屏的候选去选，选到旁边那个词。
+        self.cand_map.clear();
     }
 
     /// 删词：先找到显示位置对应的词，再调 librime + 记黑名单。
@@ -742,6 +796,9 @@ impl Logic {
             out.page_size = page_size;
         }
         // 记下这一屏候选：候选窗点击/删词要用它把"显示下标"换算回 Rime 下标。
+        // 同时回给 DLL：服务若中途断线，DLL 的本地兜底也要按同一张映射选词
+        // （黑名单过滤过候选后，显示下标和 Rime 下标不是一一对应的恒等关系）。
+        out.cand_map = cand_map.clone();
         self.overlay = overlay;
         self.cand_map = cand_map;
         out.engine_ok = self.engine.is_some();
@@ -1150,4 +1207,63 @@ fn apply_config(eng: &mut RimeEngine) {
         ("ascii_mode".into(), cfg.input.ascii_mode),
         ("simplification".into(), true),
     ]);
+}
+
+/// 选词之后该上屏什么、要不要丢掉剩余拼音。
+///
+/// `commit` 是 librime 给的提交文本；它为空而引擎**还在组合**，说明选中的候选只
+/// 覆盖了输入的一部分（部分选词，例如 `cunzai` 里选「纯」）。这时 librime 把选中的
+/// 字留在组合串里（"纯zai"），下一次空格会把剩下的拼音一起上屏 —— 用户看到的就是
+/// 「选第一个字，把后面的字也带上了」。所以这里改成：只上屏被选中的那一条，剩下的
+/// 拼音由调用方清掉。
+///
+/// 返回 `(上屏文本, 是否要清掉剩余组合)`。`picked` 拿不到（理论上不会）时不清组合，
+/// 免得把用户的输入白丢。
+fn resolve_pick(commit: String, composing: bool, picked: Option<String>) -> (String, bool) {
+    if !commit.is_empty() {
+        return (commit, false);
+    }
+    if composing {
+        if let Some(text) = picked {
+            return (text, true);
+        }
+    }
+    (String::new(), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_pick;
+
+    /// 整词候选：librime 正常给出 commit，原样上屏。
+    #[test]
+    fn full_word_commit_is_kept() {
+        let (text, drop_rest) = resolve_pick("你好".into(), false, Some("你好".into()));
+        assert_eq!(text, "你好");
+        assert!(!drop_rest);
+    }
+
+    /// 部分选词（多音节输入里选单字）：只上屏选中的那一条，丢掉剩余拼音。
+    #[test]
+    fn partial_selection_commits_only_picked() {
+        let (text, drop_rest) = resolve_pick(String::new(), true, Some("纯".into()));
+        assert_eq!(text, "纯");
+        assert!(drop_rest, "剩余拼音必须丢掉，否则下一次空格会把后面的字带上来");
+    }
+
+    /// 拿不到候选文本时不清组合：宁可维持 Rime 的原状态，也别把输入清空。
+    #[test]
+    fn unknown_pick_keeps_composition() {
+        let (text, drop_rest) = resolve_pick(String::new(), true, None);
+        assert!(text.is_empty());
+        assert!(!drop_rest);
+    }
+
+    /// 什么都没发生（越界/选不动）：不消费，交给正常流程。
+    #[test]
+    fn nothing_selected_stays_unconsumed() {
+        let (text, drop_rest) = resolve_pick(String::new(), false, Some("x".into()));
+        assert!(text.is_empty());
+        assert!(!drop_rest);
+    }
 }

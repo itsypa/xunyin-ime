@@ -37,8 +37,6 @@ pub struct InputConfig {
     pub toggle_key: String,
     /// 拼音音节分隔符：`'`（默认）｜`-`｜`,`｜空格｜空字符串（不显示分隔）。
     pub pinyin_separator: String,
-    /// 模糊音：启用的等价组 id 列表（见 [`InputConfig::fuzzy_rules`]）。
-    pub fuzzy: Vec<String>,
     /// 用户词典自学习（记新词 / 调频）总开关。
     pub enable_user_dict: bool,
     /// 删词键：`ctrl_digit`=Ctrl+数字 删掉当前页第 N 个候选（默认）｜`off`=关闭。
@@ -83,7 +81,6 @@ impl Default for InputConfig {
             enter_behavior: "commit".into(),
             toggle_key: "shift".into(),
             pinyin_separator: "'".into(),
-            fuzzy: Vec::new(),
             enable_user_dict: true,
             delete_key: "ctrl_digit".into(),
             enable_assoc: true,
@@ -96,44 +93,6 @@ impl Default for InputConfig {
     }
 }
 
-
-/// 模糊音可选组：id、设置页显示名、对应的 Rime algebra 规则。
-///
-/// 规则用 `derive`（派生读音）而不是 `xform`（改写读音）：模糊音应当**同时**
-/// 保留标准读音，即"zhu/zhu 都能出主/猪"，而不是把 zhu 变成 zu。
-pub const FUZZY_GROUPS: &[(&str, &str, &[&str])] = &[
-    ("zh_z", "zh ↔ z（知/资）", &["derive/^zh/z/", "derive/^z/zh/"]),
-    ("ch_c", "ch ↔ c（吃/次）", &["derive/^ch/c/", "derive/^c/ch/"]),
-    ("sh_s", "sh ↔ s（诗/思）", &["derive/^sh/s/", "derive/^s/sh/"]),
-    ("n_l", "n ↔ l（南/兰）", &["derive/^n/l/", "derive/^l/n/"]),
-    ("f_h", "f ↔ h（福/湖）", &["derive/^f/h/", "derive/^h/f/"]),
-    ("r_l", "r ↔ l（热/乐）", &["derive/^r/l/", "derive/^l/r/"]),
-    (
-        "an_ang",
-        "an ↔ ang（三/桑）",
-        &["derive/(.*)an$/$1ang/", "derive/(.*)ang$/$1an/"],
-    ),
-    (
-        "en_eng",
-        "en ↔ eng（森/僧）",
-        &["derive/(.*)en$/$1eng/", "derive/(.*)eng$/$1en/"],
-    ),
-    (
-        "in_ing",
-        "in ↔ ing（金/京）",
-        &["derive/(.*)in$/$1ing/", "derive/(.*)ing$/$1in/"],
-    ),
-    (
-        "ian_iang",
-        "ian ↔ iang（先/香）",
-        &["derive/(.*)ian$/$1iang/", "derive/(.*)iang$/$1ian/"],
-    ),
-    (
-        "uan_uang",
-        "uan ↔ uang（专/装）",
-        &["derive/(.*)uan$/$1uang/", "derive/(.*)uang$/$1uan/"],
-    ),
-];
 
 impl InputConfig {
     /// 查自定义标点：命中返回 Some(输出文本)；未命中/空配置返回 None（走 Rime 内置）。
@@ -160,38 +119,17 @@ impl InputConfig {
         }
     }
 
-    /// 启用的模糊音规则（按 FUZZY_GROUPS 顺序展开）。
-    pub fn fuzzy_rules(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for (id, _, rules) in FUZZY_GROUPS {
-            if self.fuzzy.iter().any(|f| f == id) {
-                out.extend(rules.iter().map(|r| (*r).to_string()));
-            }
-        }
-        out
-    }
-
-    /// 生成 `<schema>.custom.yaml` 的内容（模糊音 + 用户词典开关 + 基础 algebra）。
+    /// 生成 `<schema>.custom.yaml` 的内容（用户词典开关 + 候选来源）。
     ///
-    /// `base_algebra` 为随包 schema 里 `speller/algebra` 的原始规则：Rime 的 `patch`
-    /// 对列表是**整体替换**，所以必须把基础规则一并写回，否则模糊音会把缩略/纠错等
-    /// 内置规则挤掉。
-    pub fn schema_patch_yaml(&self, base_algebra: &[String]) -> Option<String> {
-        let fuzzy = self.fuzzy_rules();
+    /// **不再写 `speller/algebra`**：口音（模糊音）已经整个功能移除，随包方案里的
+    /// 标准读音就是唯一口径（见 `xunyin_rich.schema.yaml` 的 `speller/algebra`）。
+    pub fn schema_patch_yaml(&self) -> Option<String> {
         let sources_default =
             self.enable_emoji && self.enable_english && self.enable_custom_phrase;
-        if fuzzy.is_empty() && self.enable_user_dict && sources_default {
+        if self.enable_user_dict && sources_default {
             return None; // 无需补丁
         }
         let mut s = String::from("# 由迅音输入法设置中心生成；手工修改会在下次保存设置时被覆盖。\npatch:\n");
-        if !fuzzy.is_empty() {
-            s.push_str("  speller/algebra:\n");
-            for r in fuzzy.iter().chain(base_algebra.iter()) {
-                s.push_str("    - ");
-                s.push_str(r);
-                s.push('\n');
-            }
-        }
         if !self.enable_user_dict {
             s.push_str("  translator/enable_user_dict: false\n");
         }
@@ -381,54 +319,43 @@ pub fn config_path() -> PathBuf {
     user_data_dir().join("config.json")
 }
 
-/// 从随包 schema（`<schema_id>.schema.yaml`）里取出 `speller/algebra` 的规则列表。
+/// 把「自学习 / 候选来源」同步进用户目录的 `<schema>.custom.yaml`。
 ///
-/// 只做缩进解析（不引入 YAML 依赖）：定位 `speller:` 段下的 `algebra:`，收集其后
-/// 缩进更深的 `- xxx` 行，直到遇到同级或更浅的键。
-pub fn read_schema_algebra(schema_path: &std::path::Path) -> Vec<String> {
-    let Ok(text) = fs::read_to_string(schema_path) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut in_speller = false;
-    let mut in_algebra = false;
-    let mut algebra_indent = 0usize;
-    for raw in text.lines() {
-        let line = raw.trim_end();
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let indent = line.len() - trimmed.len();
-        if !in_speller {
-            if trimmed == "speller:" && indent == 0 {
-                in_speller = true;
+/// 这是**唯一的写入口**：设置中心保存设置、状态栏菜单、服务启动自检都走这里，
+/// 免得三处各写一份、迟早写歪。
+///
+/// 该删就删：旧版本会把口音（模糊音）规则写进这个补丁（`speller/algebra` 是整体
+/// 替换，最容易把配置和实际行为搞脱节），口音功能移除后它还留在用户目录里。
+/// 这里按配置算出**唯一正确**的内容：不需要补丁时删除文件，返回是否真的改了文件
+/// （调用方据此决定要不要重建索引）。
+pub fn sync_schema_patch(cfg: &XunyinConfig) -> Result<bool, String> {
+    sync_schema_patch_in(cfg, &user_data_dir())
+}
+
+/// [`sync_schema_patch`] 的实现：显式给用户目录，便于单元测试（不碰 %APPDATA%）。
+fn sync_schema_patch_in(cfg: &XunyinConfig, user_dir: &std::path::Path) -> Result<bool, String> {
+    let schema_id = cfg.input.schema.trim();
+    if schema_id.is_empty() {
+        return Ok(false);
+    }
+    let file = user_dir.join(format!("{schema_id}.custom.yaml"));
+    match cfg.input.schema_patch_yaml() {
+        Some(content) => {
+            if fs::read_to_string(&file).map(|cur| cur == content).unwrap_or(false) {
+                return Ok(false);
             }
-            continue;
+            fs::create_dir_all(user_dir).map_err(|e| e.to_string())?;
+            fs::write(&file, content).map_err(|e| e.to_string())?;
+            Ok(true)
         }
-        if !in_algebra {
-            if indent == 0 {
-                break; // 出了 speller 段
+        None => {
+            if file.exists() {
+                fs::remove_file(&file).map_err(|e| e.to_string())?;
+                return Ok(true);
             }
-            if trimmed == "algebra:" {
-                in_algebra = true;
-                algebra_indent = indent;
-            }
-            continue;
-        }
-        if indent <= algebra_indent {
-            break; // algebra 列表结束
-        }
-        if let Some(rule) = trimmed.strip_prefix("- ") {
-            // 去掉可能的行内注释与引号
-            let rule = rule.split(" #").next().unwrap_or(rule).trim();
-            let rule = rule.trim_matches('"').trim_matches('\'');
-            if !rule.is_empty() {
-                out.push(rule.to_string());
-            }
+            Ok(false)
         }
     }
-    out
 }
 
 /// 从磁盘读取配置；文件不存在或损坏时返回默认值。
@@ -565,7 +492,6 @@ mod tests {
         assert_eq!(cfg.input.separator(), "'");
         assert!(cfg.input.enable_user_dict);
         assert!(cfg.appearance.show_status_bar);
-        assert!(cfg.input.fuzzy.is_empty());
     }
 
     /// 分隔符：非法值回退默认，空串表示不显示分隔。
@@ -580,63 +506,77 @@ mod tests {
         assert_eq!(cfg.separator(), "'");
     }
 
-    /// 模糊音规则：按组顺序展开，未启用的组不出规则。
-    #[test]
-    fn fuzzy_rules_expand_in_order() {
-        let mut cfg = InputConfig::default();
-        cfg.fuzzy = vec!["sh_s".into(), "zh_z".into()];
-        let rules = cfg.fuzzy_rules();
-        assert_eq!(
-            rules,
-            vec![
-                "derive/^zh/z/".to_string(),
-                "derive/^z/zh/".to_string(),
-                "derive/^sh/s/".to_string(),
-                "derive/^s/sh/".to_string(),
-            ]
-        );
-    }
-
-    /// 无模糊音 + 自学习开启 = 不需要补丁；否则补丁必须带上基础 algebra（Rime 的
-    /// patch 对列表是整体替换，漏了会把缩略等内置规则挤掉）。
+    /// 自学习开启 + 候选来源默认 = 不需要补丁；否则补丁只写开关，**不再写 algebra**
+    /// （口音规则已整个移除，读音只认随包方案里的标准音）。
     #[test]
     fn schema_patch_yaml_content() {
-        let base = vec!["abbrev/^([a-z]).+$/$1/".to_string()];
         let mut cfg = InputConfig::default();
-        assert!(cfg.schema_patch_yaml(&base).is_none(), "无需补丁时不应写文件");
+        assert!(cfg.schema_patch_yaml().is_none(), "无需补丁时不应写文件");
 
-        cfg.fuzzy = vec!["zh_z".into()];
-        let yaml = cfg.schema_patch_yaml(&base).expect("应生成补丁");
-        let z = yaml.find("derive/^zh/z/").expect("含模糊规则");
-        let b = yaml.find("abbrev/^([a-z]).+$/$1/").expect("含基础规则");
-        assert!(z < b, "模糊规则应排在内置规则之前");
-        assert!(!yaml.contains("enable_user_dict"), "自学习默认开，不该写进补丁");
-
-        cfg.fuzzy.clear();
         cfg.enable_user_dict = false;
-        let yaml = cfg.schema_patch_yaml(&base).expect("应生成补丁");
+        let yaml = cfg.schema_patch_yaml().expect("应生成补丁");
         assert!(yaml.contains("translator/enable_user_dict: false"));
-        assert!(!yaml.contains("speller/algebra"), "无模糊音时不写 algebra");
+        assert!(!yaml.contains("speller/algebra"), "不再写读音规则");
+
+        cfg.enable_user_dict = true;
+        cfg.enable_emoji = false;
+        let yaml = cfg.schema_patch_yaml().expect("应生成补丁");
+        assert!(yaml.contains("engine/translators:"));
+        assert!(yaml.contains("table_translator@import_dict"), "导入词库通道要一直在");
+        assert!(!yaml.contains("table_translator@emoji"), "关掉的来源不该出现");
+        assert!(!yaml.contains("speller/algebra"), "不再写读音规则");
     }
 
-    /// schema algebra 解析：只取 speller 段下 algebra 的列表项。
+    /// 方案补丁必须能**删**：旧版本会把口音规则写进 `<schema>.custom.yaml`，功能移除后
+    /// 用户目录里还留着，Rime 会继续按它匹配（「ni 能打出 li 的字」就是这么来的）。
+    /// 这里锁住「不需要补丁 → 文件被删掉」和「内容一致 → 不重写（不触发重建）」。
     #[test]
-    fn read_schema_algebra_parses_list() {
-        let mut p = std::env::temp_dir();
-        p.push(format!("xunyin-algebra-test-{}.yaml", std::process::id()));
+    fn sync_schema_patch_writes_and_removes() {
+        let base_dir =
+            std::env::temp_dir().join(format!("xunyin-patch-test-{}", std::process::id()));
+        let user = base_dir.join("user");
+        std::fs::create_dir_all(&user).unwrap();
+
+        let mut cfg = XunyinConfig::default();
+        cfg.input.schema = "t".into();
+
+        // 1) 旧版本留下的口音补丁：不需要补丁时必须删掉
         std::fs::write(
-            &p,
-            "schema:\n  schema_id: t\nspeller:\n  alphabet: abc\n  algebra:\n    - erase/^hm$/\n    - abbrev/^([a-z]).+$/$1/   # 注释\npunctuator:\n  x: y\n",
+            user.join("t.custom.yaml"),
+            "patch:\n  speller/algebra:\n    - derive/^n/l/\n",
         )
-        .expect("写临时 schema");
-        let got = read_schema_algebra(&p);
-        let _ = std::fs::remove_file(&p);
-        assert_eq!(
-            got,
-            vec![
-                "erase/^hm$/".to_string(),
-                "abbrev/^([a-z]).+$/$1/".to_string()
-            ]
-        );
+        .unwrap();
+        assert!(sync_schema_patch_in(&cfg, &user).unwrap(), "旧补丁应被删掉");
+        assert!(!user.join("t.custom.yaml").exists(), "文件应已删除");
+        assert!(!sync_schema_patch_in(&cfg, &user).unwrap(), "再同步不应有变化");
+
+        // 2) 需要补丁（关掉自学习）→ 写文件，且不带任何读音规则
+        cfg.input.enable_user_dict = false;
+        assert!(sync_schema_patch_in(&cfg, &user).unwrap(), "应写入补丁");
+        let text = std::fs::read_to_string(user.join("t.custom.yaml")).unwrap();
+        assert!(text.contains("enable_user_dict: false"), "补丁内容不对：{text}");
+        assert!(!text.contains("speller/algebra"), "补丁里不该再有读音规则：{text}");
+
+        // 3) 内容没变 → 不重写（不触发重建索引）
+        assert!(!sync_schema_patch_in(&cfg, &user).unwrap(), "内容一致时不应重写");
+
+        // 4) 打开自学习 → 补丁不再需要，删除
+        cfg.input.enable_user_dict = true;
+        assert!(sync_schema_patch_in(&cfg, &user).unwrap(), "应删除补丁");
+        assert!(!user.join("t.custom.yaml").exists());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    /// 老配置里可能还带着 `fuzzy` 字段：反序列化必须照常成功（否则升级即丢全部设置）。
+    #[test]
+    fn old_config_with_fuzzy_field_still_parses() {
+        let json = r#"{
+            "input": { "schema": "xunyin_rich", "fuzzy": ["n_l", "zh_z"], "page_size": 9 },
+            "appearance": {}, "dict": {}, "version": 1
+        }"#;
+        let cfg: XunyinConfig = serde_json::from_str(json).expect("老配置应能反序列化");
+        assert_eq!(cfg.input.page_size, 9, "其他字段不能被带丢");
+        assert_eq!(cfg.input.schema, "xunyin_rich");
     }
 }

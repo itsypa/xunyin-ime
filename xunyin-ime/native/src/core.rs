@@ -305,6 +305,14 @@ impl Core {
         let shared = self.shared_data_dir.clone();
         let page_size = load_config().input.page_size;
         std::thread::spawn(move || {
+            // 先把方案补丁按当前配置对齐再部署：手动「重新部署」也要能把旧版本
+            // 留下的补丁（比如早已移除的口音规则）清掉，而不是把旧规则编译一遍。
+            let cfg = load_config();
+            match xunyin_rime::config::sync_schema_patch(&cfg) {
+                Ok(true) => println!("xunyin: 方案补丁已按配置修正"),
+                Ok(false) => {}
+                Err(e) => eprintln!("xunyin: 方案补丁同步失败：{e}"),
+            }
             // 先收录新装的方案（拷进来的 *.schema.yaml 不进 schema_list 就不会生效）
             let user = user_data_dir();
             match xunyin_rime::schema_list::sync_default_patch(&shared, &user, page_size) {
@@ -346,11 +354,11 @@ impl Core {
         load_config()
     }
 
-    /// 保存配置；返回 true 表示需要重建索引（模糊音/候选数变化）。
+    /// 保存配置；返回 true 表示需要重建索引（候选来源/自学习/候选数变化）。
     pub fn save_config(&self, cfg: &XunyinConfig, old: &XunyinConfig) -> Result<bool, String> {
         save_config(cfg).map_err(|e| e.to_string())?;
         write_page_size(cfg.input.page_size, &self.shared_data_dir)?;
-        let patch_changed = write_schema_patch(cfg, &self.shared_data_dir)?;
+        let patch_changed = write_schema_patch(cfg)?;
         let needs_deploy = patch_changed || old.input.page_size != cfg.input.page_size;
         // 不需要重建索引的改动（候选数以外的外观 / 按键行为等）：
         // 直接通知宿主进程重载配置，正在打字的应用立刻用新设置。
@@ -365,7 +373,7 @@ impl Core {
         let cfg = XunyinConfig::default();
         let _ = save_config(&cfg);
         let _ = write_page_size(cfg.input.page_size, &self.shared_data_dir);
-        let _ = write_schema_patch(&cfg, &self.shared_data_dir);
+        let _ = write_schema_patch(&cfg);
         self.redeploy();
         cfg
     }
@@ -927,6 +935,9 @@ impl Core {
                 }
             }
         }
+        // 导入的补丁可能来自旧版本（例如带着已移除的口音规则）：按当前配置重新对齐，
+        // 再做重建。否则"恢复设置"反而会把旧规则带回来。
+        let _ = write_schema_patch(&cfg);
         self.redeploy();
         Ok(cfg)
     }
@@ -1222,36 +1233,12 @@ fn write_page_size(page_size: u32, shared: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 把模糊音 / 自学习开关写进 `<schema>.custom.yaml`；返回文件是否变化。
-fn write_schema_patch(cfg: &XunyinConfig, shared: &Path) -> Result<bool, String> {
-    let dir = user_data_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let schema_id = cfg.input.schema.trim();
-    if schema_id.is_empty() {
-        return Ok(false);
-    }
-    let file = dir.join(format!("{schema_id}.custom.yaml"));
-    let base =
-        xunyin_rime::config::read_schema_algebra(&shared.join(format!("{schema_id}.schema.yaml")));
-    match cfg.input.schema_patch_yaml(&base) {
-        Some(content) => {
-            let unchanged = std::fs::read_to_string(&file)
-                .map(|cur| cur == content)
-                .unwrap_or(false);
-            if unchanged {
-                return Ok(false);
-            }
-            std::fs::write(&file, content).map_err(|e| e.to_string())?;
-            Ok(true)
-        }
-        None => {
-            if file.exists() {
-                std::fs::remove_file(&file).map_err(|e| e.to_string())?;
-                return Ok(true);
-            }
-            Ok(false)
-        }
-    }
+/// 把自学习 / 候选来源开关写进 `<schema>.custom.yaml`；返回文件是否变化。
+///
+/// 实现在共享 crate 里（[`xunyin_rime::config::sync_schema_patch`]）：服务启动自检与
+/// 状态栏菜单也走同一份，避免三处各写一份、把补丁写歪。
+fn write_schema_patch(cfg: &XunyinConfig) -> Result<bool, String> {
+    xunyin_rime::config::sync_schema_patch(cfg)
 }
 
 fn open_path(p: &Path) -> Result<(), String> {

@@ -351,9 +351,6 @@ enum Id {
     MinWidth,
     CandGap,
     BarMargin,
-    Fuzzy(usize),
-    /// 模糊音快速预设：0 南方口音 1 前后鼻音 2 全部 3 清空
-    FuzzyPreset(usize),
     PunctKey,
     PunctOut,
     PunctAdd,
@@ -436,9 +433,11 @@ enum Focus {
 
 /// 一页设置：图标、标题、一句说明、所属分组。
 ///
-/// 以前只有 4 页，每页塞十来张卡片（"输入设置"一页里同时有方案、按键、模糊音、
-/// 标点），找一项要来回扫。现在按"输入 / 外观 / 词库 / 其他"四组拆成 9 页，
+/// 以前只有 4 页，每页塞十来张卡片（"输入设置"一页里同时有方案、按键、标点），
+/// 找一项要来回扫。现在按"输入 / 外观 / 词库 / 其他"四组拆成 8 页，
 /// 每页只放同一类设置；分组名直接画在侧栏里，用户在侧栏就能看出分类。
+///
+/// 口音（模糊音）整页已移除：输入法只认普通话标准读音，不做方言/口音放宽。
 struct PageDef {
     icon: &'static str,
     title: &'static str,
@@ -448,12 +447,11 @@ struct PageDef {
 
 /// 侧栏图标取自 `Segoe Fluent Icons` / `Segoe MDL2 Assets` 的私有区码位，
 /// 每个都在 Win10 的 MDL2 里用 tools/render-glyph.ps1 打过点阵确认。
-/// E765 键盘、E8D4 键帽、E8CB 钥匙、E790 调色板、E7F4 显示器、
+/// E765 键盘、E8D4 键帽、E790 调色板、E7F4 显示器、
 /// E8C4 状态条、E8F1 书架、E8A5 文档、E946 圆圈 i。
-const PAGES: [PageDef; 9] = [
+const PAGES: [PageDef; 8] = [
     PageDef { icon: "\u{E765}", title: "常规输入", subtitle: "输入方案、中英模式、候选来源与学习", group: "输入" },
     PageDef { icon: "\u{E8D4}", title: "按键与标点", subtitle: "回车、切换键、拼音分隔符与自定义标点", group: "输入" },
-    PageDef { icon: "\u{E8CB}", title: "模糊音", subtitle: "按口音放宽声母、韵母的匹配", group: "输入" },
     PageDef { icon: "\u{E790}", title: "主题与配色", subtitle: "候选窗预览、主题预设与逐项配色", group: "外观" },
     PageDef { icon: "\u{E7F4}", title: "候选窗", subtitle: "排列、字体、字号、圆角与内边距", group: "外观" },
     PageDef { icon: "\u{E8C4}", title: "状态栏与皮肤", subtitle: "右下角状态栏与界面资源文件", group: "外观" },
@@ -461,7 +459,7 @@ const PAGES: [PageDef; 9] = [
     PageDef { icon: "\u{E8A5}", title: "自定义短语", subtitle: "按编码直达常用词句，添加后立即生效", group: "词库" },
     PageDef { icon: "\u{E946}", title: "关于与维护", subtitle: "版本、引擎、快捷键、维护与统计", group: "其他" },
 ];
-const PAGES_EMOJI: [&str; 9] = ["⌨", "⌨", "🔑", "🎨", "▣", "▤", "📚", "📝", "ⓘ"];
+const PAGES_EMOJI: [&str; 8] = ["⌨", "⌨", "🎨", "▣", "▤", "📚", "📝", "ⓘ"];
 
 struct App {
     hwnd: HWND,
@@ -835,7 +833,7 @@ impl App {
             app.gdiplus = token;
         }
         app.rebuild_fonts();
-        // 调试用：XUNYIN_UI_PAGE=0..8 直接打开指定页（配合 XUNYIN_UI_DUMP 检查布局）
+        // 调试用：XUNYIN_UI_PAGE=0..7 直接打开指定页（配合 XUNYIN_UI_DUMP 检查布局）
         if let Ok(p) = std::env::var("XUNYIN_UI_PAGE") {
             if let Ok(n) = p.trim().parse::<usize>() {
                 app.page = n.min(PAGES.len() - 1);
@@ -1160,28 +1158,6 @@ impl App {
     /// 危险操作（删除 / 清空）：中性底 + 红色文字，别用大红色实心块抢视线。
     fn button_danger(&mut self, dc: HDC, id: Id, r: RECT, label: &str) {
         self.button_ex(dc, id, r, label, false, true)
-    }
-
-    /// 轻量强调按钮：浅色强调底 + 强调色文字。用于"快捷预设"这类次要入口，
-    /// 一页里既有主按钮又有它时，不会像三颗实心蓝按钮那样抢视线。
-    fn button_soft(&mut self, dc: HDC, id: Id, r: RECT, label: &str) {
-        let t = self.theme.clone();
-        let hot = self.hover == Some(id);
-        let down = self.pressed == Some(id);
-        unsafe {
-            if let Some(g) = Gfx::new(dc) {
-                let bg = if down {
-                    mix_argb(t.accent_soft, t.accent, 0.18)
-                } else if hot {
-                    mix_argb(t.accent_soft, t.accent, 0.10)
-                } else {
-                    t.accent_soft
-                };
-                g.fill_round(r, R_CTRL, bg);
-            }
-            text(dc, r, label, self.font, t.accent, DT_CENTER, true);
-        }
-        self.push_hit(id, r);
     }
 
     fn button_ex(&mut self, dc: HDC, id: Id, r: RECT, label: &str, primary: bool, danger: bool) {
@@ -1552,21 +1528,6 @@ unsafe fn font_face_name(font: &HFONT) -> String {
 }
 
 // ---------------- 选项表与小工具 ----------------
-
-/// 模糊音组（id 必须与 xunyin-rime::config::FUZZY_GROUPS 一致）。
-const FUZZY_LABELS: [(&str, &str); 11] = [
-    ("zh_z", "zh ↔ z"),
-    ("ch_c", "ch ↔ c"),
-    ("sh_s", "sh ↔ s"),
-    ("n_l", "n ↔ l"),
-    ("f_h", "f ↔ h"),
-    ("r_l", "r ↔ l"),
-    ("an_ang", "an ↔ ang"),
-    ("en_eng", "en ↔ eng"),
-    ("in_ing", "in ↔ ing"),
-    ("ian_iang", "ian ↔ iang"),
-    ("uan_uang", "uan ↔ uang"),
-];
 
 const COLOR_LABELS: [&str; 7] = [
     "主色调", "背景色", "文字颜色", "选中背景", "选中文字", "注释颜色", "边框颜色",
@@ -2178,40 +2139,6 @@ impl App {
             }
             Id::SwitchPhrase => {
                 self.cfg.input.enable_custom_phrase = !self.cfg.input.enable_custom_phrase;
-                self.mark_dirty();
-            }
-            Id::Fuzzy(i) => {
-                let gid = FUZZY_LABELS[i].0;
-                let list = &mut self.cfg.input.fuzzy;
-                if let Some(pos) = list.iter().position(|f| f == gid) {
-                    list.remove(pos);
-                } else {
-                    list.push(gid.to_string());
-                }
-                self.mark_dirty();
-            }
-            Id::FuzzyPreset(kind) => {
-                let preset: &[&str] = match kind {
-                    0 => &["zh_z", "ch_c", "sh_s", "n_l"],
-                    1 => &["an_ang", "en_eng", "in_ing"],
-                    2 => &[
-                        "zh_z", "ch_c", "sh_s", "n_l", "f_h", "r_l", "an_ang", "en_eng", "in_ing",
-                        "ian_iang", "uan_uang",
-                    ],
-                    _ => &[],
-                };
-                if kind == 3 {
-                    self.cfg.input.fuzzy.clear();
-                    self.toast("已清空模糊音");
-                } else {
-                    // 预设是"并集"：不会把用户已经勾的组挤掉，只会补上没勾的
-                    for g in preset {
-                        if !self.cfg.input.fuzzy.iter().any(|f| f == g) {
-                            self.cfg.input.fuzzy.push((*g).to_string());
-                        }
-                    }
-                    self.toast(&format!("已启用模糊音（共 {} 组）", self.cfg.input.fuzzy.len()));
-                }
                 self.mark_dirty();
             }
             Id::PunctKey => self.focus = Focus::PunctKey,
@@ -3076,7 +3003,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     // 顺带刷新输入统计：只在"关于与维护"页开着时读一次小文件，
                     // 这样窗口开着打字，数字也会跟着涨
                     if let Some(app) = main_of(hwnd) {
-                        if app.page == 8 {
+                        if app.page == PAGES.len() - 1 {
                             let fresh = app.core.input_stats();
                             if fresh != app.input_stats {
                                 app.input_stats = fresh;
@@ -3280,7 +3207,7 @@ fn paint(app: &mut App) {
             let sr = RECT { left: app.s(21), top: app.s(43), right: side_w - app.s(12), bottom: app.s(61) };
             text(mem, sr, "设置中心", app.font_small, t.text3, DT_LEFT, true);
         }
-        // 分组导航：组名是小号浅色字，条目 34px 高；9 页 + 4 个组名在最小窗口里也放得下
+        // 分组导航：组名是小号浅色字，条目 34px 高；8 页 + 4 个组名在最小窗口里也放得下
         let mut ny = app.s(78);
         let mut last_group = "";
         let nav_h = app.s(34);
@@ -3375,12 +3302,11 @@ fn paint(app: &mut App) {
         let used = match app.page {
             0 => draw_input(app, mem, cx, cy0 - app.scroll, cw),
             1 => draw_keys(app, mem, cx, cy0 - app.scroll, cw),
-            2 => draw_fuzzy(app, mem, cx, cy0 - app.scroll, cw),
-            3 => draw_appearance(app, mem, cx, cy0 - app.scroll, cw),
-            4 => draw_candidate(app, mem, cx, cy0 - app.scroll, cw),
-            5 => draw_status(app, mem, cx, cy0 - app.scroll, cw),
-            6 => draw_dict(app, mem, cx, cy0 - app.scroll, cw),
-            7 => draw_phrases(app, mem, cx, cy0 - app.scroll, cw),
+            2 => draw_appearance(app, mem, cx, cy0 - app.scroll, cw),
+            3 => draw_candidate(app, mem, cx, cy0 - app.scroll, cw),
+            4 => draw_status(app, mem, cx, cy0 - app.scroll, cw),
+            5 => draw_dict(app, mem, cx, cy0 - app.scroll, cw),
+            6 => draw_phrases(app, mem, cx, cy0 - app.scroll, cw),
             _ => draw_about(app, mem, cx, cy0 - app.scroll, cw),
         };
         // 注意：绘制时已经减去了 scroll，所以这里要先加回来才是真正的内容高度。
@@ -3714,78 +3640,6 @@ fn draw_keys(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     cols.bottom() + app.s(10)
 }
 
-fn draw_fuzzy(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
-    let t = app.theme.clone();
-    let y0 = page_header(app, dc, x0, y0, w);
-
-    // 模糊音组：整行 4 列勾选，下面一排快速预设。
-    let card_h = app.card_h_inner(app.s(3 * 30 + 12 + 34));
-    let cy = app.card(dc, x0, y0, w, card_h, "模糊音组", "勾选后自动重建索引，几秒后生效");
-    let inner = w - app.s(36);
-    let lx = x0 + app.s(18);
-    let grid_gap = app.s(8);
-    let cell_w = (inner - grid_gap * 3) / 4;
-    for i in 0..FUZZY_LABELS.len() {
-        let (gid, label) = FUZZY_LABELS[i];
-        let col = (i % 4) as i32;
-        let row = (i / 4) as i32;
-        let r = RECT {
-            left: lx + col * (cell_w + grid_gap),
-            top: cy + row * app.s(30),
-            right: lx + col * (cell_w + grid_gap) + cell_w - app.s(6),
-            bottom: cy + row * app.s(30) + app.s(26),
-        };
-        let on = app.cfg.input.fuzzy.iter().any(|f| f == gid);
-        app.checkbox(dc, Id::Fuzzy(i), r, label, on);
-    }
-    let py = cy + app.s(3 * 30) + app.s(12);
-    let presets = app.btn_row(lx, py, inner, 4, 34);
-    for (i, label) in ["南方口音常用", "前后鼻音", "全部开启", "清空"].iter().enumerate() {
-        if i == 3 {
-            app.button_danger(dc, Id::FuzzyPreset(i), presets[i], label);
-        } else {
-            app.button_soft(dc, Id::FuzzyPreset(i), presets[i], label);
-        }
-    }
-
-    // 说明卡：三列小字，比一大段段落好扫。
-    let iy = y0 + card_h + app.s(COL_GAP);
-    let ih = app.card_h_inner(app.s(64));
-    let cy = app.card(dc, x0, iy, w, ih, "模糊音怎么工作", "");
-    let inner = w - app.s(36);
-    let lx = x0 + app.s(18);
-    let col_w = (inner - app.s(24) * 2) / 3;
-    let notes = [
-        ("双向派生", "开启「zh ↔ z」后，zhu 与 zu 都能出「主」"),
-        ("保留标准音", "模糊音是在标准读音之外补充，不替换正确拼音"),
-        ("按需启用", "只勾你分不清的组；勾太多会让候选变杂"),
-    ];
-    for (i, (title, desc)) in notes.iter().enumerate() {
-        let bx = lx + i as i32 * (col_w + app.s(24));
-        unsafe {
-            text(
-                dc,
-                RECT { left: bx, top: cy, right: bx + col_w, bottom: cy + app.s(22) },
-                title,
-                app.font_bold,
-                t.text,
-                DT_LEFT,
-                true,
-            );
-            text(
-                dc,
-                RECT { left: bx, top: cy + app.s(24), right: bx + col_w, bottom: cy + app.s(64) },
-                desc,
-                app.font_small,
-                t.text3,
-                DT_LEFT,
-                false,
-            );
-        }
-    }
-
-    iy + ih + app.s(10)
-}
 
 fn draw_appearance(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let y0 = page_header(app, dc, x0, y0, w);
