@@ -28,7 +28,7 @@ use windows::Win32::System::Pipes::{
 /// （DLL 靠 exe 指纹变化触发重启）。协议兼容时"服务比 DLL 新"也能直接用，
 /// 所以改服务代码**不需要重编 DLL、更不需要重开宿主应用**。
 /// 记法：与 xunyin-rime::svc_proto::SVC_TAG 保持同一个值。
-pub const SVC_TAG: &str = "20261202-1";
+pub const SVC_TAG: &str = "20261202-2";
 /// 协议版本：消息格式不兼容时才改。
 pub const PROTO: u32 = 1;
 
@@ -256,8 +256,18 @@ fn serve(h: HANDLE) {
             "hello" => {
                 let pid = msg.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
                 client = pid as u32;
+                // 老 DLL 不认「部分选词继续组合」的回复；只有自己声明了才走新行为，
+                // 避免服务热更新后、旧宿主里点一下候选就把拼音全丢了。
+                let partial_select = msg
+                    .get("partial_select")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if input_enabled() {
+                    let pid = client;
+                    with_logic(move |l| l.set_client_partial(pid, partial_select));
+                }
                 log(&format!(
-                    "hello: 客户端 pid={pid} proto={:?} dll_tag={:?}",
+                    "hello: 客户端 pid={pid} proto={:?} dll_tag={:?} partial_select={partial_select}",
                     msg.get("proto"),
                     msg.get("dll_tag")
                 ));

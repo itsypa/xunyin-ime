@@ -320,7 +320,16 @@ fn kill_process(pid: u32) {
 fn handshake(f: &mut std::fs::File) -> std::io::Result<(String, u32, u32)> {
     send(
         f,
-        &serde_json::json!({ "t": "hello", "proto": PROTO, "pid": std::process::id(), "dll_tag": SVC_TAG }),
+        // partial_select：告诉服务「本 DLL 认部分选词的回复（commit 为空 +
+        // preedit 是剩下的拼音）」。老服务忽略这个字段；新服务对没声明的老 DLL
+        // 退回「选了哪条就上屏哪条」，免得点候选把拼音全丢掉。
+        &serde_json::json!({
+            "t": "hello",
+            "proto": PROTO,
+            "pid": std::process::id(),
+            "dll_tag": SVC_TAG,
+            "partial_select": true
+        }),
     )?;
     let ack = recv(f, 5_000)?;
     let tag = ack.get("tag").and_then(|v| v.as_str()).unwrap_or("").to_string();

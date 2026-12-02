@@ -183,6 +183,44 @@ pub fn probe_anchor_now(
     }
 }
 
+/// 更新组合串（部分选词后用：只留下还没选的那部分拼音）。
+///
+/// 与 [`schedule_commit`] 的区别：不结束组合、不隐藏候选窗 —— 用户还要继续
+/// 选后面的词。
+fn schedule_compose(shared: &Arc<Mutex<SharedState>>, preedit: String, caret: usize) {
+    let (ctx, tid) = {
+        let st = match shared.lock() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        (st.last_context.clone(), st.tid)
+    };
+    let Some(ctx) = ctx else { return };
+    if tid == 0 {
+        return;
+    }
+    let sink: ITfCompositionSink = match windows_core::ComObject::new(CompSink {
+        shared: shared.clone(),
+        _life: crate::lifetime::ComLifetime::new(),
+    })
+    .cast()
+    {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let session = windows_core::ComObject::new(EditSession::new(
+        shared.clone(),
+        ctx.clone(),
+        sink,
+        EditAction::Update(preedit, caret),
+    ));
+    let sess: ITfEditSession = match session.cast() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let _ = unsafe { ctx.RequestEditSession(tid, &sess, TF_ES_SYNC | TF_ES_READWRITE) };
+}
+
 /// 提交/清除组合（点击选字后调用，运行于 TSF 线程）。
 fn schedule_commit(shared: &Arc<Mutex<SharedState>>, commit: String) {
     let (ctx, tid) = {
@@ -922,14 +960,14 @@ impl CandidateWindow {
         }
     }
 
-    fn on_click(&self, index: usize) {
+    fn on_click(&mut self, index: usize) {
         let shared = match self.shared.lock() {
             Ok(s) => s.clone(),
             Err(_) => return,
         };
         let Some(shared) = shared else { return };
         // 服务接管输入时，候选与组合状态都在服务里：把**显示下标**交给它，
-        // 它自己换算 Rime 下标并返回要上屏的文本。
+        // 它自己换算 Rime 下标并返回结果。
         if crate::svc::ready() {
             if let Some(r) = crate::svc::select(index) {
                 // 不记上屏文本（日志可能进诊断包）：只记长度
@@ -937,6 +975,34 @@ impl CandidateWindow {
                     "candidate click: 服务返回 {} 字",
                     r.commit.chars().count()
                 );
+                if r.commit.is_empty() && !r.preedit.is_empty() {
+                    // 部分选词（多音节输入里选了只覆盖一部分的候选）：服务那边
+                    // 组合串只剩没选的部分（"寸zai" → "zai"），候选也换成那部分。
+                    // 只更新组合串与候选，**不结束组合**：用户接着挨个选后面的词。
+                    let n_overlay = r.overlay_len.min(r.candidates.len());
+                    if let Ok(mut st) = shared.lock() {
+                        st.overlay = r.candidates[..n_overlay].to_vec();
+                        let expect = r.candidates.len().saturating_sub(n_overlay);
+                        st.cand_map = if r.cand_map.len() == expect {
+                            r.cand_map.clone()
+                        } else {
+                            (n_overlay..r.candidates.len()).collect()
+                        };
+                        st.v_mode = None;
+                    }
+                    schedule_compose(&shared, r.preedit.clone(), r.caret);
+                    self.update(
+                        r.candidates.clone(),
+                        r.comments.clone(),
+                        r.selected,
+                        r.page,
+                        r.page_size.max(1),
+                        None,
+                        false,
+                        false,
+                    );
+                    return;
+                }
                 if let Ok(mut st) = shared.lock() {
                     st.overlay.clear();
                     st.v_mode = None;
@@ -975,29 +1041,81 @@ impl CandidateWindow {
             Err(_) => disp,
         };
         let mut commit = String::new();
+        // 部分选词：librime 把选中的词并进组合串、剩下的拼音留在组合里。
+        // 记下新的组合串与候选，稍后只更新组合、不结束输入（继续挨个选词）。
+        let mut partial: Option<(String, usize, Vec<(String, String)>, usize, usize, usize)> = None;
         if let Some(eng) = engine::ensure_engine() {
             if let Ok(mut e) = eng.lock() {
-                // 先记下选中的那一条：部分选词（候选只覆盖输入的一部分）时
-                // librime 会把选中的字留在组合串里，下一次空格会连带把后面的字
-                // 上屏。这里只上屏用户点的那一条。
-                let picked = e
-                    .get_context()
-                    .and_then(|c| c.candidates.get(index).map(|x| x.text.clone()));
                 // 显示下标是**当前页**内的下标：必须用「当前页选词」接口，
                 // 用全局的 select_candidate 在翻页后会选到第一页的词。
                 if e.select_candidate_on_current_page(index) {
                     commit = e.get_commit_text();
                     if commit.is_empty() && e.is_composing() {
-                        if let Some(text) = picked {
-                            commit = text;
-                            e.clear_composition();
+                        if let Some(s) = e.get_context() {
+                            let sep = xunyin_rime::config::load_config().input.separator();
+                            let (preedit, caret) = xunyin_rime::preedit::format(
+                                &s.preedit,
+                                s.cursor_pos.min(s.preedit.len()),
+                                &sep,
+                            );
+                            partial = Some((
+                                preedit,
+                                caret,
+                                s.candidates
+                                    .iter()
+                                    .map(|c| (c.text.clone(), c.comment.clone()))
+                                    .collect(),
+                                s.highlighted.max(0) as usize,
+                                s.page_no.max(0) as usize,
+                                s.page_size.max(0) as usize,
+                            ));
                         }
                     }
                 }
             }
         }
+        if let Some((preedit, caret, cands, highlighted, page, page_size)) = partial {
+            let (texts, comments, map, selected) = partial_screen(cands, highlighted);
+            if let Ok(mut st) = shared.lock() {
+                st.overlay.clear();
+                st.cand_map = map;
+                st.v_mode = None;
+            }
+            schedule_compose(&shared, preedit, caret);
+            self.update(
+                texts,
+                comments,
+                selected,
+                page,
+                page_size.max(1),
+                None,
+                false,
+                false,
+            );
+            return;
+        }
         schedule_commit(&shared, commit);
     }
+}
+
+/// 部分选词后的新一屏候选：按删词黑名单过滤，并给出「显示下标 → Rime 下标」映射。
+pub fn partial_screen(
+    cands: Vec<(String, String)>,
+    highlighted: usize,
+) -> (Vec<String>, Vec<String>, Vec<usize>, usize) {
+    let mut texts = Vec::new();
+    let mut comments = Vec::new();
+    let mut map = Vec::new();
+    for (i, (t, c)) in cands.into_iter().enumerate() {
+        if xunyin_rime::blocklist::is_blocked(&t) {
+            continue;
+        }
+        map.push(i);
+        texts.push(t);
+        comments.push(c);
+    }
+    let selected = map.iter().position(|&ri| ri == highlighted).unwrap_or(0);
+    (texts, comments, map, selected)
 }
 
 impl Drop for CandidateWindow {

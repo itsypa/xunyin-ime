@@ -44,6 +44,9 @@ pub struct Logic {
     last_commit: Option<(String, std::time::Instant)>,
     /// 联想候选
     assoc_followers: Vec<String>,
+    /// 客户端 DLL 是否支持「部分选词继续组合」（hello 里的 partial_select）。
+    /// 老 DLL 只认「选了哪条就上屏哪条」，回空 commit 会把它的组合串清掉。
+    client_partial: HashMap<u32, bool>,
 }
 
 impl Logic {
@@ -60,6 +63,7 @@ impl Logic {
             web: None,
             last_commit: None,
             assoc_followers: Vec::new(),
+            client_partial: HashMap::new(),
         }
     }
 
@@ -365,27 +369,33 @@ impl Logic {
         }
         let disp = display_index - self.overlay.len();
         let rime_idx = self.cand_map.get(disp).copied().unwrap_or(disp);
-        // 先记下要被选中的那一条：部分选词（候选只覆盖输入的一部分）时要用它的文本上屏
-        let picked = self
-            .engine()
-            .and_then(|e| e.get_context())
-            .and_then(|c| c.candidates.get(rime_idx).map(|x| x.text.clone()));
         let mut commit = String::new();
+        // 部分选词：候选只覆盖输入的一部分（`cunzai` 里选「寸」）。
+        let mut partial = false;
+        // 老 DLL 不认「继续组合」这种回复（commit 为空 + preedit 是剩下的拼音），
+        // 它只会按 commit 上屏、空 commit 就当清空 —— 那就退回旧行为：只上屏选中的
+        // 那一条。只有声明了 partial_select 的 DLL 才走「挨个选词」。
+        let partial_ok = self.client_partial.get(&client).copied().unwrap_or(false);
+        let picked = if partial_ok {
+            None
+        } else {
+            self.engine()
+                .and_then(|e| e.get_context())
+                .and_then(|c| c.candidates.get(rime_idx).map(|x| x.text.clone()))
+        };
         if let Some(e) = self.engine() {
             // 必须选「当前页」：ime 侧给的永远是页内下标，librime 的
             // select_candidate 却是跨页全局下标，翻页后会选到第一页的词。
             if e.select_candidate_on_current_page(rime_idx) {
                 commit = e.get_commit_text();
-                let (text, drop_rest) = resolve_pick(commit, e.is_composing(), picked.clone());
-                commit = text;
-                if drop_rest {
-                    // 部分选词：选中的候选只覆盖输入的一部分（例如 `cunzai` 里选「纯」）。
-                    // librime 会把选中的字留在组合串里（"纯zai"）等用户继续选剩下的，
-                    // 于是下一次空格/数字会把后面的字一起上屏 —— 用户看到的就是
-                    // 「选第一个字，把后面的字也带上了」。按输入法的通行做法：选了哪条
-                    // 就只上屏哪条，没选中的剩余拼音丢掉。
-                    e.clear_composition();
-                }
+                // librime 这时已经把选中的词并进组合串、剩下的拼音留在组合里
+                // （"寸zai"）——正好就是「挨个选词」：下一次选词只针对剩下的拼音，
+                // 剩下的如果正好是固定词组，候选里也会给出来。
+                //
+                // 这里必须把新的组合串和候选取出来回给宿主，并且**按键算已消费**：
+                // 漏了消费，这颗数字键会再交给 Rime，在剩下的拼音上又选一次 ——
+                // 用户看到的就是「选第一个字，把后面的字也一起选了」。
+                partial = commit.is_empty() && e.is_composing();
             }
         }
         if !commit.is_empty() {
@@ -396,10 +406,36 @@ impl Logic {
             out.comments = self.overlay_comments.clone();
             out.overlay_len = self.overlay.len();
             out.selected = 0;
+        } else if partial && partial_ok {
+            self.cancel_overlay();
+            let snapshot = self.engine().and_then(|e| e.get_context());
+            self.after_key(String::new(), snapshot, &cfg, &mut out, false);
+            out.consume = true;
+        } else if partial {
+            // 老 DLL：选哪条就只上屏哪条，剩下的拼音丢掉（它只能这么用）。
+            if let Some(text) = picked {
+                if let Some(e) = self.engine() {
+                    e.clear_composition();
+                }
+                self.cancel_overlay();
+                self.learn_and_set_assoc(&text, &cfg);
+                out.commit = text;
+                out.candidates = self.overlay.clone();
+                out.comments = self.overlay_comments.clone();
+                out.overlay_len = self.overlay.len();
+                out.selected = 0;
+            } else {
+                out.consume = false;
+            }
         } else {
             out.consume = false;
         }
         out
+    }
+
+    /// 记下某个客户端 DLL 是否支持「部分选词继续组合」（`hello` 里的 partial_select）。
+    pub fn set_client_partial(&mut self, client: u32, on: bool) {
+        self.client_partial.insert(client, on);
     }
 
     /// 上屏后：学习「上一词 → 本词」，并把联想候选摆进叠加区（DLL 直接显示）。
@@ -1065,8 +1101,26 @@ impl Logic {
         }
         // 客户端在 key() 开头已经切好，这里沿用当前那个
         let r = self.select(self.last_client.unwrap_or(0), idx);
-        if !r.consume || r.commit.is_empty() {
+        if !r.consume {
             return None;
+        }
+        if r.commit.is_empty() {
+            // 部分选词：组合串只剩没选的那部分（"寸zai" → 选完「寸」后是 "zai"），
+            // 候选也换成剩下的。整份结果照搬给宿主，按键算消费，别再交给 Rime。
+            if r.preedit.is_empty() {
+                return None;
+            }
+            out.preedit = r.preedit;
+            out.caret = r.caret;
+            out.candidates = r.candidates;
+            out.comments = r.comments;
+            out.overlay_len = r.overlay_len;
+            out.cand_map = r.cand_map;
+            out.selected = r.selected;
+            out.page = r.page;
+            out.page_size = r.page_size;
+            out.consume = true;
+            return Some(true);
         }
         // 选词键上屏后清掉 select() 刚摆好的联想，避免下一次空格/数字误选它。
         if is_candidate_select_key(vk) {
@@ -1209,61 +1263,3 @@ fn apply_config(eng: &mut RimeEngine) {
     ]);
 }
 
-/// 选词之后该上屏什么、要不要丢掉剩余拼音。
-///
-/// `commit` 是 librime 给的提交文本；它为空而引擎**还在组合**，说明选中的候选只
-/// 覆盖了输入的一部分（部分选词，例如 `cunzai` 里选「纯」）。这时 librime 把选中的
-/// 字留在组合串里（"纯zai"），下一次空格会把剩下的拼音一起上屏 —— 用户看到的就是
-/// 「选第一个字，把后面的字也带上了」。所以这里改成：只上屏被选中的那一条，剩下的
-/// 拼音由调用方清掉。
-///
-/// 返回 `(上屏文本, 是否要清掉剩余组合)`。`picked` 拿不到（理论上不会）时不清组合，
-/// 免得把用户的输入白丢。
-fn resolve_pick(commit: String, composing: bool, picked: Option<String>) -> (String, bool) {
-    if !commit.is_empty() {
-        return (commit, false);
-    }
-    if composing {
-        if let Some(text) = picked {
-            return (text, true);
-        }
-    }
-    (String::new(), false)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::resolve_pick;
-
-    /// 整词候选：librime 正常给出 commit，原样上屏。
-    #[test]
-    fn full_word_commit_is_kept() {
-        let (text, drop_rest) = resolve_pick("你好".into(), false, Some("你好".into()));
-        assert_eq!(text, "你好");
-        assert!(!drop_rest);
-    }
-
-    /// 部分选词（多音节输入里选单字）：只上屏选中的那一条，丢掉剩余拼音。
-    #[test]
-    fn partial_selection_commits_only_picked() {
-        let (text, drop_rest) = resolve_pick(String::new(), true, Some("纯".into()));
-        assert_eq!(text, "纯");
-        assert!(drop_rest, "剩余拼音必须丢掉，否则下一次空格会把后面的字带上来");
-    }
-
-    /// 拿不到候选文本时不清组合：宁可维持 Rime 的原状态，也别把输入清空。
-    #[test]
-    fn unknown_pick_keeps_composition() {
-        let (text, drop_rest) = resolve_pick(String::new(), true, None);
-        assert!(text.is_empty());
-        assert!(!drop_rest);
-    }
-
-    /// 什么都没发生（越界/选不动）：不消费，交给正常流程。
-    #[test]
-    fn nothing_selected_stays_unconsumed() {
-        let (text, drop_rest) = resolve_pick(String::new(), false, Some("x".into()));
-        assert!(text.is_empty());
-        assert!(!drop_rest);
-    }
-}

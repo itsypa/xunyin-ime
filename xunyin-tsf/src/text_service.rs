@@ -549,27 +549,47 @@ impl TextService_Impl {
         }
         let rime_idx = cand_map.get(disp).copied().unwrap_or(disp);
         let mut commit = String::new();
+        // 部分选词：librime 把选中的词并进组合串、剩下的拼音留在组合里
+        // （"寸zai"）。记下新的组合串与候选，稍后只更新组合、不结束输入。
+        let mut partial: Option<(String, usize, Vec<(String, String)>, usize, usize, usize)> = None;
         if let Some(arc) = engine::ensure_engine() {
             if let Ok(mut e) = arc.lock() {
-                // 先记下选中的那一条：部分选词时要拿它的文本上屏
-                let picked = e
-                    .get_context()
-                    .and_then(|c| c.candidates.get(rime_idx).map(|x| x.text.clone()));
                 // 页内下标 → librime 的「当前页选词」接口。用全局的
                 // select_candidate 在翻页后会选到第一页的词。
                 if e.select_candidate_on_current_page(rime_idx) {
                     commit = e.get_commit_text();
-                    // 部分选词（候选只覆盖输入的一部分）：librime 把选中的字留在
-                    // 组合串里（"纯zai"），再按一次空格就会把后面的字一起上屏。
-                    // 只上屏用户选的那一条，剩下的拼音丢掉。
                     if commit.is_empty() && e.is_composing() {
-                        if let Some(text) = picked {
-                            commit = text;
-                            e.clear_composition();
+                        if let Some(s) = e.get_context() {
+                            let sep = cached_cfg().input.separator();
+                            let (preedit, caret) =
+                                format_preedit(&s.preedit, s.cursor_pos.min(s.preedit.len()), sep);
+                            partial = Some((
+                                preedit,
+                                caret,
+                                s.candidates
+                                    .iter()
+                                    .map(|c| (c.text.clone(), c.comment.clone()))
+                                    .collect(),
+                                s.highlighted.max(0) as usize,
+                                s.page_no.max(0) as usize,
+                                s.page_size.max(0) as usize,
+                            ));
                         }
                     }
                 }
             }
+        }
+        if let Some((preedit, caret, cands, highlighted, page, page_size)) = partial {
+            // 逐词选择：组合串保留剩下的拼音，候选换成剩下部分的 —— 不要像
+            // 以前那样把剩下的拼音丢掉，用户还要接着选后面的词。
+            let (texts, comments, map, selected) = crate::candidate_window::partial_screen(cands, highlighted);
+            if let Ok(mut st) = self.shared.lock() {
+                st.overlay.clear();
+                st.cand_map = map;
+            }
+            let _ = self.schedule_edit(context, &preedit, "", caret);
+            self.update_candidates(texts, comments, selected, page, page_size.max(1), false);
+            return Some(true);
         }
         if commit.is_empty() {
             return None; // 越界：交给正常流程
