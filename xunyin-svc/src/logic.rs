@@ -1170,7 +1170,7 @@ fn sync_scheme_list() {
 }
 
 /// 引擎数据目录（与 DLL、设置中心一致）。
-fn data_dirs() -> (std::path::PathBuf, std::path::PathBuf) {
+pub(crate) fn data_dirs() -> (std::path::PathBuf, std::path::PathBuf) {
     let user = xunyin_rime::user_data_dir();
     if let Ok(p) = std::env::var("XUNYIN_SHARED_DATA") {
         return (std::path::PathBuf::from(p), user);

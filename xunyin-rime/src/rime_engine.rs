@@ -303,7 +303,12 @@ impl RimeEngine {
         traits.distribution_code_name = to_cstring("xunyin-ime").into_raw();
         traits.distribution_version = to_cstring("0.1.0").into_raw();
         traits.app_name = to_cstring(app_name).into_raw();
-        traits.min_log_level = 1; // warning
+        // 日志级别：默认 1（warning），排障时用 XUNYIN_RIME_LOG_LEVEL=0 打开 info，
+        // 部署失败会打印它到底在写哪个文件（"saving config file '…'"）。
+        traits.min_log_level = std::env::var("XUNYIN_RIME_LOG_LEVEL")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(1);
         traits.log_dir = to_cstring("").into_raw(); // 默认日志目录
         // prebuilt 数据目录：随应用打包的已编译词库索引（${shared}/build）。
         // staging 目录：部署时的临时构建目录（${user}/build）。

@@ -28,7 +28,7 @@ use windows::Win32::System::Pipes::{
 /// （DLL 靠 exe 指纹变化触发重启）。协议兼容时"服务比 DLL 新"也能直接用，
 /// 所以改服务代码**不需要重编 DLL、更不需要重开宿主应用**。
 /// 记法：与 xunyin-rime::svc_proto::SVC_TAG 保持同一个值。
-pub const SVC_TAG: &str = "20261201-3";
+pub const SVC_TAG: &str = "20261202-1";
 /// 协议版本：消息格式不兼容时才改。
 pub const PROTO: u32 = 1;
 
@@ -385,6 +385,48 @@ fn main() {
         println!("xunyin-svc {SVC_TAG} proto={PROTO}");
         return;
     }
+    // 一次性重建索引：给安装器 / 运维排障 / 「设置中心点不动」时兜底用。
+    // 不常驻、不建管道，跑完写一条重载请求就退出。
+    if arg == "--deploy" {
+        let (shared, user) = logic::data_dirs();
+        println!("shared = {}", shared.display());
+        println!("user   = {}", user.display());
+        println!("身份   = {}", process_identity());
+        // 预检：部署要往用户目录写索引。写不进去时先把原因说清楚，
+        // 别让用户只看到 librime 的 "failed to save config to stream"。
+        for probe in [
+            user.join("deploy-probe.tmp"),
+            user.join("build").join("deploy-probe.tmp"),
+        ] {
+            match std::fs::OpenOptions::new().create(true).write(true).open(&probe) {
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&probe);
+                }
+                Err(e) => println!("⚠ 目录不可写（{e}）：{}", probe.display()),
+            }
+        }
+        // 已存在的编译产物再单独探一次：只读/被占用时这里能看出是哪个文件。
+        for f in ["build/xunyin_rich.schema.yaml", "user.yaml", "reload.request"] {
+            let p = user.join(f);
+            if p.exists() {
+                match std::fs::OpenOptions::new().write(true).open(&p) {
+                    Ok(_) => {}
+                    Err(e) => println!("⚠ 文件不可写（{e}）：{}", p.display()),
+                }
+            }
+        }
+        println!("正在重建索引（词库大的机器可能要几分钟，别关窗口）…");
+        let ok = xunyin_rime::RimeEngine::deploy_only(
+            &shared.to_string_lossy(),
+            &user.to_string_lossy(),
+        );
+        let marked = xunyin_rime::reload::mark(xunyin_rime::reload::REQUEST_RELOAD);
+        println!(
+            "重建索引{}；已通知正在运行的输入法重载（{marked}）",
+            if ok { "完成" } else { "失败" }
+        );
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     log(&format!(
         "服务启动 tag={SVC_TAG} proto={PROTO} 输入路径={} 管道={} exe={:?}",
         input_enabled(),
@@ -487,5 +529,69 @@ fn main() {
                 let _ = CloseHandle(h);
             }
         }
+    }
+}
+
+/// 当前进程令牌的一句话描述：完整性级别 + 是否 AppContainer。
+///
+/// `--deploy` 要写用户数据目录；进程若被放进 AppContainer / 低完整性（例如从
+/// 沙箱终端里启动），写文件会一律 ACCESS_DENIED，外面只能看到 librime 的
+/// "failed to save config to stream"。先把身份打出来，排障少绕弯。
+fn process_identity() -> String {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+        TokenIsAppContainer, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return "令牌不可读".into();
+        }
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut len);
+        let mut buf = vec![0u8; len as usize];
+        let level = if len > 0
+            && GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                len,
+                &mut len,
+            )
+            .is_ok()
+        {
+            let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+            let sid = label.Label.Sid;
+            let count = *GetSidSubAuthorityCount(sid);
+            let rid = if count > 0 {
+                *GetSidSubAuthority(sid, (count - 1) as u32)
+            } else {
+                0
+            };
+            match rid {
+                0x1000 => "低（Low）",
+                0x2000 => "中（Medium）",
+                0x3000 => "高（High）",
+                0x4000 => "系统（System）",
+                _ => "其它",
+            }
+        } else {
+            "未知"
+        };
+        let mut is_ac = 0i32;
+        let mut ret = 0u32;
+        let ac = GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            Some(&mut is_ac as *mut i32 as *mut core::ffi::c_void),
+            core::mem::size_of::<i32>() as u32,
+            &mut ret,
+        )
+        .is_ok()
+            && is_ac != 0;
+        let _ = CloseHandle(token);
+        format!("完整性={level} AppContainer={ac}")
     }
 }

@@ -2476,8 +2476,14 @@ impl App {
                 });
             }
             Id::Redeploy => {
-                self.core.redeploy();
-                self.toast("已开始重新部署（编译完成后自动生效，无需重启应用）");
+                if self.core.engine_ready() {
+                    self.core.redeploy();
+                    self.toast("已开始重新部署（编译完成后自动生效，无需重启应用）");
+                } else {
+                    // 引擎没就绪时 deploy_full 会直接返回 false，界面上必须有区别，
+                    // 否则用户看到「已开始」却什么都没发生（真实踩过）。
+                    self.toast("引擎未就绪，无法重建索引（重开设置中心再试一次）");
+                }
             }
             Id::ResetAll => {
                 self.cfg = self.core.reset_config();

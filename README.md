@@ -107,6 +107,12 @@ cargo test --lib -- preedit:: keycode:: config:: quick_input:: stats::   # 跳�
 
 - **日志**：默认不记用户输入（只记长度/数量）。排查输入问题：`New-Item "$env:APPDATA\com.xunyin.ime\log-input" -Force`
   （5 秒内生效），或设 `XUNYIN_LOG_INPUT=1`。日志在 `logs\tsf.log`（宿主 DLL）与 `logs\svc.log`（服务）。
+
+- **索引重建（不依赖界面）**：`build\dev-deploy\tsf\xunyin-svc.exe --deploy` 跑完就退出，
+  会重建索引并写 `reload.request`；失败时先打印进程身份和具体写不动的文件。
+  看到 `身份 = 完整性=低（Low）` 就说明 exe 是从带 Low 标签的目录启动的（DSH 工作区即如此），
+  低完整性进程写不了 `%APPDATA%`：`icacls <exe> /setintegritylevel Medium` 或把 exe 放到普通目录再跑；
+  `tools\deploy-*.ps1` 部署后已自动归位。
 - 设置中心「关于与维护」→ **备份与诊断**：导出诊断包、导出/导入全部设置、恢复内置皮肤；
   **维护**：打开数据/日志/皮肤目录、清空日志、恢复默认设置、重载配置、重新部署。
 - 词库管理：细胞词库开关、导入词库（txt/scel，含整个文件夹）、导入/导出短语、

@@ -1,4 +1,4 @@
-﻿param(
+param(
     [ValidateSet("x64", "x86")]
     [string]$Arch = "x64",
     # 原生设置中心（Win32，无 WebView）：debug 版窗口出现也只要 ~130ms，
@@ -43,6 +43,11 @@ if (-not $SkipBuild) {
 
 $exe = Join-Path $nativeDir "target\$outSub\xunyin-ime.exe"
 if (-not (Test-Path $exe)) { throw "settings exe not found: $exe" }
+
+# 完整性标签归位：工作区里的 exe 可能带「低完整性（Low）」标签，从它启动的进程
+# 会跟着变成低完整性 —— 写不了 %APPDATA% 的数据目录，「重新部署」会静默失败。
+# 普通环境本来就是 Medium，这里只是兜底。
+try { icacls $exe /setintegritylevel Medium *> $null } catch {}
 
 if (-not $SkipSign) {
     $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Thumbprint -eq $certThumb }

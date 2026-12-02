@@ -300,44 +300,61 @@ impl Core {
     }
 
 
+    /// 引擎是否已就绪（设置中心自己那份）。没就绪时「重新部署」会静默失败，
+    /// 所以界面上要能看出区别。
+    pub fn engine_ready(&self) -> bool {
+        self.engine
+            .lock()
+            .map(|e| e.is_initialized())
+            .unwrap_or(false)
+    }
+
     pub fn redeploy(&self) {
         let engine_arc = self.engine.clone();
         let shared = self.shared_data_dir.clone();
         let page_size = load_config().input.page_size;
         std::thread::spawn(move || {
+            core_log("重新部署：开始");
             // 先把方案补丁按当前配置对齐再部署：手动「重新部署」也要能把旧版本
             // 留下的补丁（比如早已移除的口音规则）清掉，而不是把旧规则编译一遍。
             let cfg = load_config();
             match xunyin_rime::config::sync_schema_patch(&cfg) {
-                Ok(true) => println!("xunyin: 方案补丁已按配置修正"),
+                Ok(true) => core_log("重新部署：方案补丁已按配置修正"),
                 Ok(false) => {}
-                Err(e) => eprintln!("xunyin: 方案补丁同步失败：{e}"),
+                Err(e) => core_log(&format!("重新部署：方案补丁同步失败：{e}")),
             }
             // 先收录新装的方案（拷进来的 *.schema.yaml 不进 schema_list 就不会生效）
             let user = user_data_dir();
             match xunyin_rime::schema_list::sync_default_patch(&shared, &user, page_size) {
-                Ok(true) => println!("xunyin: 发现新方案，已加入方案清单"),
+                Ok(true) => core_log("重新部署：发现新方案，已加入方案清单"),
                 Ok(false) => {}
-                Err(e) => eprintln!("xunyin: 方案清单更新失败：{e}"),
+                Err(e) => core_log(&format!("重新部署：方案清单更新失败：{e}")),
             }
             if let Ok(e) = engine_arc.lock() {
-                // 完整检查式部署：会扫描到新方案、新词库（与「重新部署」语义一致）
-                if !e.deploy_full() {
-                    // 引擎不可用时也要通知一次：宿主进程会自行重建
-                    xunyin_rime::reload::mark(xunyin_rime::reload::REQUEST_RELOAD);
-                    return;
+                if !e.is_initialized() {
+                    core_log("重新部署：引擎未就绪，跳过（下次启动会重建）");
+                } else {
+                    // 完整检查式部署：会扫描到新方案、新词库（与「重新部署」语义一致）
+                    let started = e.deploy_full();
+                    core_log(&format!("重新部署：deploy_full -> {started}"));
+                    if started {
+                        // 等索引编译完再通知：宿主进程重载后会立刻读 build 目录，
+                        // 半成品索引会让新方案/新词库看起来没生效。
+                        let done = e.wait_deploy(300_000);
+                        core_log(if done {
+                            "重新部署：索引编译完成"
+                        } else {
+                            "重新部署：等待超时（索引可能仍在编译）"
+                        });
+                    }
                 }
-                // 等索引编译完再通知：宿主进程重载后会立刻读 build 目录，
-                // 半成品索引会让新方案/新词库看起来没生效。
-                let done = e.wait_deploy(300_000);
-                if !done {
-                    eprintln!("xunyin: 重新部署超时（索引可能仍在编译）");
-                }
+            } else {
+                core_log("重新部署：引擎锁不可用");
             }
             // 写重载请求：所有正在运行的应用（记事本 / Edge / ChatGPT …）
             // 都会自己重建引擎，不用重启。
             let ok = xunyin_rime::reload::mark(xunyin_rime::reload::REQUEST_RELOAD);
-            println!("xunyin: 重新部署完成，已通知宿主进程重载 ({ok})");
+            core_log(&format!("重新部署：已通知宿主进程重载（{ok}）"));
         });
     }
 

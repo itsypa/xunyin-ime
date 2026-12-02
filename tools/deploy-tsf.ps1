@@ -1,4 +1,4 @@
-﻿param(
+param(
     [ValidateSet("x64", "x86")]
     [string]$Arch = "x64",
     # 暂存布局根目录：DLL 复制到这里再注册。默认 build\dev-deploy（已被 .gitignore 忽略）。
@@ -150,6 +150,16 @@ if (Test-Path -LiteralPath $svcOut) {
     Write-Host "[$Arch] 警告：没找到服务产物 $svcOut（输入法仍可用，只是服务不参与）"
 }
 Write-Host "[$Arch] staged: $dst"
+
+# 完整性标签归位：本仓库放在 DSH 工作区里时，文件会带「低完整性（Low）」标签，
+# 而 Windows 会让**从工作区启动的进程**也变成低完整性 —— 低完整性进程写不了
+# %APPDATA% 下的数据目录，表现是：服务不写日志/词库、「重新部署」静默失败、
+# 索引永远重建不了。部署完统一归到 Medium；普通环境本来就是 Medium，无副作用。
+Get-ChildItem -LiteralPath $stageDir -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Extension -in ".exe", ".dll" } |
+    ForEach-Object {
+        try { icacls $_.FullName /setintegritylevel Medium *> $null } catch {}
+    }
 
 # 词库自检：DLL 依次找 <dll>\rime\data → <dll>\..\rime\data → 上溯 3 级的 xunyin-ime\rime\data
 $dataCandidates = @(
