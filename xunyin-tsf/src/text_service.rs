@@ -1157,6 +1157,22 @@ impl TextService_Impl {
                 overlay.push(w);
             }
         }
+        // 字体里没有字形的候选（例如 𠲍 U+20C8D）GDI 会画成空白，用户看到的
+        // 是一条空选项、点下去却上屏一个看不见的字：直接不列出来（与服务侧一致）。
+        let font_family = cfg.appearance.font_family.clone();
+        {
+            let mut i = 0;
+            while i < overlay.len() {
+                if xunyin_rime::glyph::readable(&font_family, &overlay[i]) {
+                    i += 1;
+                } else {
+                    overlay.remove(i);
+                    if i < overlay_comments.len() {
+                        overlay_comments.remove(i);
+                    }
+                }
+            }
+        }
         // 黑名单：删掉的错词不再展示；顺带记下显示下标 → Rime 下标的映射
         let mut cand_map: Vec<usize> = Vec::with_capacity(candidates.len());
         let (disp_candidates, disp_comments) = {
@@ -1169,6 +1185,10 @@ impl TextService_Impl {
                 }
                 if xunyin_rime::blocklist::is_blocked(&t) {
                     crate::tsf_log!("keydown: 1 个候选已被删词过滤");
+                    continue;
+                }
+                // 画不出来的字不列（否则候选框里是一条空白）
+                if !xunyin_rime::glyph::readable(&font_family, &t) {
                     continue;
                 }
                 cand_map.push(i);

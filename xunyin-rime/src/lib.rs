@@ -10,6 +10,7 @@
 pub mod assoc;
 pub mod blocklist;
 pub mod config;
+pub mod glyph;
 pub mod keycode;
 pub mod lunar;
 mod lunar_table;

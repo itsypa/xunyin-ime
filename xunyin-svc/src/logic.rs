@@ -784,6 +784,11 @@ impl Logic {
                 overlay.push(w);
             }
         }
+        // 字体里没有字形的候选（例如 𠲍 U+20C8D）GDI 会画成**空白**，用户看到的
+        // 是一条空选项、点下去却上屏一个看不见的字。这种候选没用，直接不列出。
+        // emoji 走系统字体回退能正常画出来，不受影响（见 xunyin_rime::glyph）。
+        let font_family = cfg.appearance.font_family.clone();
+        retain_readable(&mut overlay, &mut overlay_comments, &font_family);
         // Rime 候选 + 黑名单过滤 + 显示下标 → Rime 下标映射
         let (cands, comments, selected, page, page_size) = match snapshot.as_ref() {
             Some(s) => (
@@ -804,6 +809,10 @@ impl Logic {
                 continue;
             }
             if blocklist::is_blocked(&t) {
+                continue;
+            }
+            // 画不出来的字不列（否则候选框里是一条空白）
+            if !xunyin_rime::glyph::readable(&font_family, &t) {
                 continue;
             }
             cand_map.push(i);
@@ -1263,3 +1272,22 @@ fn apply_config(eng: &mut RimeEngine) {
     ]);
 }
 
+
+/// 过滤掉字体画不出来的候选（注释一起挪动）。
+///
+/// GDI 遇到字体里没有的字形时不报错、也不画方框，而是什么都不画：候选框里就是
+/// 一条空白选项，点下去却上屏一个看不见的字。与其显示一个谁也看不懂的空行，
+/// 不如不列出来。
+fn retain_readable(texts: &mut Vec<String>, comments: &mut Vec<String>, family: &str) {
+    let mut i = 0;
+    while i < texts.len() {
+        if xunyin_rime::glyph::readable(family, &texts[i]) {
+            i += 1;
+        } else {
+            texts.remove(i);
+            if i < comments.len() {
+                comments.remove(i);
+            }
+        }
+    }
+}
