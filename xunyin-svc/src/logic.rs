@@ -23,11 +23,16 @@ pub struct Logic {
     /// 正在后台重建索引（分钟级）。这期间按键直接让宿主退回自己的逻辑，
     /// 不能让宿主在管道上等超时。
     redeploying: bool,
-    /// 按应用记的中英状态：client(pid) → (ascii_mode, 最近一次使用时间 ms)。
+    /// 按应用记的中英状态：应用名（宿主 exe，如 "wps.exe"）→ (ascii_mode, 最近一次使用时间 ms)。
     ///
     /// 输入逻辑搬进服务后，所有应用共用同一个会话，于是"在 A 应用切到英文"会连累 B 应用。
     /// 原来每个宿主进程各有自己的引擎，天然是各记各的；这里把那份行为补回来。
-    app_modes: HashMap<u32, (bool, u64)>,
+    ///
+    /// **按 exe 名而不是 pid**：WPS/Office 这类多进程应用（窗口在 wps.exe、单元格编辑在
+    /// et.exe）按 pid 记会出现"同一个表格里中英状态来回跳"；按 pid 记的旧数据也不再管用。
+    app_modes: HashMap<String, (bool, u64)>,
+    /// pid → 宿主 exe 名（hello 里登记）；没有就用 pid 字符串当键
+    client_app: HashMap<u32, String>,
     /// 上一次发按键的客户端（切换客户端时保存/恢复它的中英状态）
     last_client: Option<u32>,
     /// 叠加候选文本（快捷输入 / 联想 / v 模式）
@@ -55,6 +60,7 @@ impl Logic {
             engine: None,
             redeploying: false,
             app_modes: load_app_modes(),
+            client_app: HashMap::new(),
             last_client: None,
             overlay: Vec::new(),
             overlay_comments: Vec::new(),
@@ -438,6 +444,21 @@ impl Logic {
         self.client_partial.insert(client, on);
     }
 
+    /// 登记客户端对应的宿主 exe 名（hello 里带的 "app"）。
+    /// 按应用名记中英状态，多进程应用（WPS：wps.exe 放窗口、et.exe 放单元格编辑）
+    /// 才不会在同一个表格里来回切中英。
+    pub fn set_client_app(&mut self, client: u32, app: &str) {
+        let name = sanitize_app_name(app);
+        if name.is_empty() {
+            return;
+        }
+        // pid 会不停换（每次开应用都新 pid），别让它无限长
+        if self.client_app.len() > 512 {
+            self.client_app.clear();
+        }
+        self.client_app.insert(client, name);
+    }
+
     /// 上屏后：学习「上一词 → 本词」，并把联想候选摆进叠加区（DLL 直接显示）。
     fn learn_and_set_assoc(&mut self, commit: &str, cfg: &xunyin_rime::XunyinConfig) {
         if commit.is_empty() {
@@ -645,15 +666,17 @@ impl Logic {
         if let Some(prev) = self.last_client {
             if let Some(e) = self.engine.as_mut() {
                 let mode = e.get_option("ascii_mode");
-                if self.app_modes.get(&prev).map(|(m, _)| *m) != Some(mode) {
-                    self.app_modes.insert(prev, (mode, now_ms()));
+                let key = self.app_key(prev);
+                if self.app_modes.get(&key).map(|(m, _)| *m) != Some(mode) {
+                    self.app_modes.insert(key, (mode, now_ms()));
                     save_app_modes(&self.app_modes);
                 }
             }
         }
-        // 再恢复这个进程自己的状态；没见过这个进程就用配置里的默认中英模式
+        // 再恢复这个应用自己的状态；没见过这个应用就用配置里的默认中英模式
         // （否则新开的应用会继承上一个应用的模式）
-        let want = match self.app_modes.get(&client) {
+        let key = self.app_key(client);
+        let want = match self.app_modes.get(&key) {
             Some((m, _)) => Some(*m),
             None => Some(cfg.input.ascii_mode),
         };
@@ -661,11 +684,20 @@ impl Logic {
             if let Some(e) = self.engine.as_mut() {
                 if e.get_option("ascii_mode") != want {
                     e.set_option("ascii_mode", want);
-                    crate::log(format!("按应用记忆：pid={client} -> ascii={want}"));
+                    crate::log(format!("按应用记忆：{key} -> ascii={want}"));
                 }
             }
         }
         self.last_client = Some(client);
+    }
+
+    /// 中英状态按什么记：宿主 exe 名优先（WPS 的 wps.exe / et.exe 各算一个），
+    /// 没登记过就退回 pid（老 DLL 不发 app 字段）。
+    fn app_key(&self, client: u32) -> String {
+        self.client_app
+            .get(&client)
+            .cloned()
+            .unwrap_or_else(|| format!("#{client}"))
     }
 
     /// 记下当前进程的状态（每次按键后调用，保证 Shift 切换也被记住）。
@@ -676,8 +708,9 @@ impl Logic {
         let Some(client) = self.last_client else { return };
         if let Some(e) = self.engine.as_mut() {
             let mode = e.get_option("ascii_mode");
-            if self.app_modes.get(&client).map(|(m, _)| *m) != Some(mode) {
-                self.app_modes.insert(client, (mode, now_ms()));
+            let key = self.app_key(client);
+            if self.app_modes.get(&key).map(|(m, _)| *m) != Some(mode) {
+                self.app_modes.insert(key, (mode, now_ms()));
                 save_app_modes(&self.app_modes);
             }
         }
@@ -1200,19 +1233,38 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 超过一周没见过的进程记录就丢掉（pid 会被系统复用，留着会串味）。
+/// 超过一周没见过的记录就丢掉（应用不再使用 / 不认识的 pid 会堆起来）。
 const APP_MODE_TTL_MS: u64 = 7 * 24 * 3600 * 1000;
 
-fn load_app_modes() -> HashMap<u32, (bool, u64)> {
+/// 规整宿主 exe 名：只留文件名、小写、限长（服务端不该无条件信任宿主传来的字符串）。
+fn sanitize_app_name(raw: &str) -> String {
+    let base = raw
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_string();
+    let mut out = String::new();
+    for c in base.chars() {
+        if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' || c == ' ' {
+            out.push(c);
+        }
+        if out.chars().count() >= 64 {
+            break;
+        }
+    }
+    out.to_lowercase()
+}
+
+fn load_app_modes() -> HashMap<String, (bool, u64)> {
     let Ok(text) = std::fs::read_to_string(app_modes_path()) else {
         return HashMap::new();
     };
-    // 形如 {"12345": [true, 1760000000000]}；解析失败就当空的（不值得为它报错）
+    // 形如 {"wps.exe": [true, 1760000000000]}；解析失败就当空的（不值得为它报错）
     match serde_json::from_str::<HashMap<String, (bool, u64)>>(&text) {
         Ok(m) => m
             .into_iter()
             .filter(|(_, (_, t))| now_ms().saturating_sub(*t) < APP_MODE_TTL_MS)
-            .filter_map(|(k, v)| k.parse::<u32>().ok().map(|pid| (pid, v)))
             .collect(),
         Err(e) => {
             crate::log(format!("app_modes.json 解析失败（忽略）：{e}"));
@@ -1221,11 +1273,11 @@ fn load_app_modes() -> HashMap<u32, (bool, u64)> {
     }
 }
 
-fn save_app_modes(modes: &HashMap<u32, (bool, u64)>) {
+fn save_app_modes(modes: &HashMap<String, (bool, u64)>) {
     let m: HashMap<String, (bool, u64)> = modes
         .iter()
         .filter(|(_, (_, t))| now_ms().saturating_sub(*t) < APP_MODE_TTL_MS)
-        .map(|(k, v)| (k.to_string(), *v))
+        .map(|(k, v)| (k.clone(), *v))
         .collect();
     let Ok(text) = serde_json::to_string(&m) else {
         return;

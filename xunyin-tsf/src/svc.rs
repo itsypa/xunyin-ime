@@ -205,6 +205,14 @@ pub fn command(name: &str) -> Option<Reply> {
     request(serde_json::json!({ "t": "command", "name": name })).and_then(parse_reply)
 }
 
+/// 查询服务端当前状态（中英 / 全半角 / 标点 / 页大小）。
+///
+/// 应用切到前台时用它校准状态栏：按应用记忆是在服务里**悄悄**改模式的，
+/// 不校准的话状态栏还挂着上一个应用的 中/英。
+pub fn status() -> Option<Reply> {
+    request(serde_json::json!({ "t": "status" })).and_then(parse_reply)
+}
+
 /// 服务 exe 的位置：优先 DLL 同目录（安装布局），其次开发布局的 target/{release,debug}。
 fn service_exe() -> Option<PathBuf> {
     let mut dir = crate::status_bar::module_dir_for_svc()?;
@@ -316,6 +324,18 @@ fn kill_process(pid: u32) {
     }
 }
 
+/// 宿主 exe 名（如 "wps.exe"）：服务按应用记中英状态，多进程应用才不会互相打架。
+/// DLL 跑在宿主进程里，`current_exe()` 拿到的就是宿主的 exe。
+fn host_exe_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default()
+}
+
 /// 一次完整握手：返回值是服务的 tag。
 fn handshake(f: &mut std::fs::File) -> std::io::Result<(String, u32, u32)> {
     send(
@@ -328,7 +348,10 @@ fn handshake(f: &mut std::fs::File) -> std::io::Result<(String, u32, u32)> {
             "proto": PROTO,
             "pid": std::process::id(),
             "dll_tag": SVC_TAG,
-            "partial_select": true
+            "partial_select": true,
+            // 宿主 exe 名：服务按**应用**记中英状态（WPS 的窗口和单元格编辑在两个
+            // 进程里，按 pid 记会让同一个表格的中英状态来回跳）
+            "app": host_exe_name()
         }),
     )?;
     let ack = recv(f, 5_000)?;

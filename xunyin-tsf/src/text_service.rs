@@ -191,6 +191,32 @@ impl TextService {
 }
 
 impl TextService_Impl {
+    /// 应用切到前台时，把服务里这个应用自己的中英/全半角/标点状态取回来。
+    ///
+    /// 「按应用记忆」是在服务里 `switch_client` 时**悄悄**改模式的：改了之后
+    /// 本进程状态栏还挂着上一个应用的 中/英。用户看到状态栏是「中」，按 Shift
+    /// 想切英文 —— 可引擎其实已经是英文了，这一按反而切回中文，接着打字全是
+    /// 拼音。表现就是「在 Excel 里打不出英文」。切前台时先校准一次就不会错位。
+    fn sync_mode_from_service(&self) {
+        if !crate::svc::ready() {
+            return;
+        }
+        let Some(r) = crate::svc::status() else {
+            return;
+        };
+        if let Ok(mut st) = self.shared.lock() {
+            st.ascii_mode = r.ascii;
+            st.full_shape = r.full;
+            st.ascii_punct = r.punct;
+        }
+        crate::tsf_log!(
+            "模式同步：ascii={} full={} punct={}",
+            r.ascii,
+            r.full,
+            r.punct
+        );
+    }
+
     /// 把服务返回的结果写回宿主：组合串 / 上屏文本 / 候选窗。
     /// 叠加候选与黑名单过滤服务已经算好，这里只负责显示与提交。
     fn apply_service_reply(
@@ -1581,6 +1607,8 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             fforeground.as_bool()
         );
         if fforeground.as_bool() && cached_cfg().appearance.show_status_bar {
+            // 先把本应用自己的中英状态从服务取回来，状态栏才不会停留在上个应用
+            self.sync_mode_from_service();
             crate::status_bar::refresh_status_bar(&self.shared);
         } else {
             crate::status_bar::hide_status_bar();
