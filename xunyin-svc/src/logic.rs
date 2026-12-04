@@ -624,6 +624,15 @@ impl Logic {
             self.v_mode = None;
             self.web = None;
             self.cancel_overlay();
+            // 还没上屏的拼音也必须清掉：否则它算在"下一个应用"头上。
+            // 真实案例：浏览器里敲了半截拼音没上屏就切到资源管理器重命名文件，
+            // 数字键 1-0 / - / = 全被当成"给上个应用的候选选词"吞掉，一个字打不出来。
+            if let Some(e) = self.engine.as_mut() {
+                if e.is_composing() {
+                    e.clear_composition();
+                    crate::log(format!("切换应用：清掉上一个应用未上屏的组合（pid={client}）"));
+                }
+            }
         }
         if !cfg.input.per_app_mode || client == 0 {
             self.last_client = Some(client);
@@ -1104,8 +1113,13 @@ impl Logic {
             0x61..=0x69 => (vk - 0x61) as usize,
             _ => return None,
         };
-        // 数字超出当前显示候选数：吞掉，别交给 Rime 选一个没显示出来的候选
+        // 数字超出当前显示候选数：**有候选**时吞掉，别交给 Rime 去选一个没显示
+        // 出来的候选；**一个候选都没有**就放行 —— 否则这颗键被白白吃掉，用户在
+        // 别的应用里根本打不出数字（例如组合串还没清干净的时候）。
         if vk != 0x20 && idx >= self.overlay.len() + self.cand_map.len() {
+            if self.overlay.is_empty() && self.cand_map.is_empty() {
+                return None;
+            }
             return Some(true);
         }
         // 客户端在 key() 开头已经切好，这里沿用当前那个
