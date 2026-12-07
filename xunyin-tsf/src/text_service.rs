@@ -1348,6 +1348,14 @@ fn test_key(shared: &Arc<Mutex<SharedState>>, vk: u32, lparam: usize) -> bool {
         return false;
     }
     let shift = key::key_state_down(0x10);
+    // 当前模式快照（英文模式下可打印键一律透传，见下）
+    let (ascii, full) = {
+        let st = shared.lock();
+        match st {
+            Ok(st) => (st.ascii_mode, st.full_shape),
+            Err(_) => (false, false),
+        }
+    };
     // 裸 Shift：交给 Rime 处理（中英切换），松开时按需切换
     // 这里一律吞下：真正的处理在 OnKeyUp（服务或本进程），若两边都没准备好，
     // handle_key_down 会返回 false，按键照样透传给应用。
@@ -1360,12 +1368,40 @@ fn test_key(shared: &Arc<Mutex<SharedState>>, vk: u32, lparam: usize) -> bool {
         return backend();
     }
     if key::vk_to_char(vk, shift).is_some() || key::vk_to_punct(vk, shift).is_some() {
+        // **只在确定会被消费时才声明接管**。TSF 的坑：OnTestKeyDown 返回 true、
+        // OnKeyDown 又返回 false 时，有些宿主（资源管理器重命名框、DirectUI 编辑框）
+        // 不会把按键再交回应用 —— 数字/`-`/`=` 就"打不出来"（真实 bug）。
+        if composing() {
+            return true; // 组合中：数字选词、-/= 翻页、字母继续拼
+        }
+        if ascii {
+            return false; // 英文模式：整颗键原样交给应用
+        }
+        if full {
+            return true; // 全角模式：数字/标点由 Rime 转成全角字符
+        }
+        // 中文·半角·未组合：数字、空格、`-`、`=` 原样交给应用
+        if is_literal_key(vk) {
+            return false;
+        }
         return true;
     }
     if key::is_function_key(vk) {
         return composing();
     }
     false
+}
+
+/// 中文·半角·未组合时要原样交给应用的按键：数字、空格、`-`、`=`。
+///
+/// 这几颗键输入法在未组合时不会消费它们：数字只有组合中才选词，`-`/`=` 只有组合中
+/// 才翻页。声明接管只会让宿主收不到按键（见 [`test_key`] 的说明）。
+fn is_literal_key(vk: u32) -> bool {
+    (0x30..=0x39).contains(&vk)        // 主键盘 1-0
+        || (0x60..=0x69).contains(&vk) // 小键盘 1-0（0x60 是小键盘 0）
+        || vk == 0x20                  // 空格
+        || vk == 0xBD                  // -
+        || vk == 0xBB // =
 }
 
 fn lock_error<T>(_: std::sync::PoisonError<T>) -> windows_core::Error {
@@ -1560,6 +1596,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         pdimfocus: Ref<'_, ITfDocumentMgr>,
         _pdimprevfocus: Ref<'_, ITfDocumentMgr>,
     ) -> Result<()> {
+        let mut had_comp = false;
         if let Ok(mut st) = self.shared.lock() {
             let new_raw = pdimfocus.cloned().map(|d| d.as_raw());
             let changed = st
@@ -1569,6 +1606,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                 .unwrap_or(true);
             st.focused_doc = pdimfocus.cloned();
             if changed {
+                had_comp = st.composition.is_some();
                 // 焦点切到另一个文档：旧的组合/锚点已失效，隐藏候选窗
                 crate::tsf_log!("OnSetFocus: document changed -> reset caret anchor");
                 st.caret_origin = None;
@@ -1583,6 +1621,17 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                 st.pending_caret = 0;
                 crate::candidate_window::hide_candidates();
             }
+        }
+        // 本端把组合扔了，服务那边的引擎必须一起扔：否则同一个进程里换了文档
+        // （资源管理器搜索框 → 重命名框）后，上一段没上屏的组合还留在服务里，
+        // 数字 1-9 被它当成选词、`-`/`=` 被当成翻页——表现就是“数字键打不出来”。
+        if had_comp && crate::svc::ready() {
+            if let Some(r) = crate::svc::command("reset") {
+                if !r.commit.is_empty() {
+                    crate::tsf_log!("OnSetFocus: reset 带出上屏 {} 字（已丢弃）", r.commit.chars().count());
+                }
+            }
+            crate::candidate_window::hide_candidates();
         }
         Ok(())
     }

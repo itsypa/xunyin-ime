@@ -559,6 +559,19 @@ impl Logic {
             "reload" => self.reload(),
             // "redeploy"（重建索引）由 main.rs 特判走后台线程，不会到这里
             "redeploy" => self.reload(),
+            // 宿主在同一个进程里换了焦点文档（资源管理器：搜索框 → 重命名框，
+            // WPS/浏览器：单元格 → 编辑框）。上一个文档没上屏的组合串留在这，
+            // 数字 1-9 会被当成选词、`-`/`=` 被当成翻页，用户看到的就是
+            // “重命名时数字键打不出来”。
+            "reset" => {
+                if let Some(e) = self.engine.as_mut() {
+                    if e.is_composing() {
+                        e.clear_composition();
+                        crate::log(format!("切换文档：清掉未上屏的组合（pid={client}）"));
+                    }
+                }
+                self.cancel_overlay();
+            }
             other => {
                 if let Some(id) = other.strip_prefix("select_schema:") {
                     if let Some(e) = self.engine() {

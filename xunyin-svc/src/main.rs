@@ -28,7 +28,7 @@ use windows::Win32::System::Pipes::{
 /// （DLL 靠 exe 指纹变化触发重启）。协议兼容时"服务比 DLL 新"也能直接用，
 /// 所以改服务代码**不需要重编 DLL、更不需要重开宿主应用**。
 /// 记法：与 xunyin-rime::svc_proto::SVC_TAG 保持同一个值。
-pub const SVC_TAG: &str = "20261204-1";
+pub const SVC_TAG: &str = "20261207-1";
 /// 协议版本：消息格式不兼容时才改。
 pub const PROTO: u32 = 1;
 
