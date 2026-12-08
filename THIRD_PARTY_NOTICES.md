@@ -21,10 +21,14 @@
   词表又源自 [iDvel/rime-ice](https://github.com/iDvel/rime-ice) 等上游。
 - 许可：各上游仓库的许可（GPL/LGPL 与开放词库许可），具体以各文件头注明的
   版权与来源为准。
-- 范围：本输入法只做拼音。随包数据只有一个方案（`xunyin_rich`）及其依赖词表；
-  五笔/仓颉/笔画/双拼等
-  无关方案与词表（stroke、cangjie5、double_pinyin*、luna_pinyin 方案定义）
-  已从随包数据中移除，`luna_pinyin.dict.yaml` 仅作为词表被引用。
+- 范围：本输入法只做拼音，随包两个方案：`xunyin_rich`（全拼）与
+  `xunyin_flypy`（小鹤双拼 + 自然码辅助码）。小鹤键位沿用 Rime 官方
+  `double_pinyin_flypy` 的键位表；辅助码取自社区整理的自然码 2000 单字辅码表
+  （`zrm_pinyin.standard_unique`），由 `tools/gen-flypy-aux.py` 生成
+  `cn_dicts/flypy_aux.dict.yaml`，只保留单字辅助码，不引入自然码的主码或方案。
+  该辅码表的来源与许可以其上游词表为准。五笔/仓颉/笔画等无关方案与词表
+  （stroke、cangjie5、luna_pinyin 方案定义）已从随包数据中移除；Rime 自带的
+  `double_pinyin*` 方案定义也不随包。`luna_pinyin.dict.yaml` 仅作为词表被引用。
 
 ## 词库取材规则（重要）
 

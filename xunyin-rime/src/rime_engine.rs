@@ -1040,6 +1040,16 @@ mod tests {
         ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// 引擎测试的用户目录。
+    ///
+    /// 不用系统临时目录：部分 Windows 环境的 Temp 上 Rime 落盘会被 ACL 拒绝，
+    /// 部署会卡满 5 分钟并留下空方案列表。target/ 下可写，也方便跨测试复用。
+    fn test_user_dir(name: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(name)
+    }
+
     /// 版本号必须不依赖引擎初始化：状态栏/设置中心的「关于」可能在还没建过
     /// 会话时就要显示它（走 init 既慢又会顺带触发部署）。
     #[test]
@@ -1060,7 +1070,7 @@ mod tests {
             .join("xunyin-ime")
             .join("rime")
             .join("data");
-        let user = std::env::temp_dir().join("xunyin-ime-test-user");
+        let user = test_user_dir("xunyin-ime-test-user");
         std::fs::create_dir_all(&user).ok();
 
         let mut engine = RimeEngine::init(
@@ -1141,7 +1151,7 @@ mod tests {
             .join("xunyin-ime")
             .join("rime")
             .join("data");
-        let user = std::env::temp_dir().join("xunyin-ime-test-user2");
+        let user = test_user_dir("xunyin-ime-test-user2");
         std::fs::create_dir_all(&user).ok();
         let mut engine = RimeEngine::init(
             &shared.to_string_lossy(),
@@ -1186,11 +1196,197 @@ mod tests {
         engine.finalize();
     }
 
-    /// 验证随包数据只包含迅音拼音方案，且 OpenCC 简化数据齐备。
+    /// 辅助码表是生成产物：逐行校验格式，避免生成器改坏后到部署阶段才报错。
+    #[test]
+    fn test_flypy_aux_dict_format() {
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let shared = manifest
+            .join("..")
+            .join("xunyin-ime")
+            .join("rime")
+            .join("data");
+        let path = shared.join("cn_dicts").join("flypy_aux.dict.yaml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("读取 {} 失败: {e}", path.display()));
+        assert!(text.contains("name: flypy_aux"), "辅码词库 name 不对");
+        let mut seen = std::collections::HashSet::new();
+        let mut rows = 0usize;
+        let mut in_body = false;
+        for (lineno, line) in text.lines().enumerate() {
+            if line.trim() == "..." {
+                in_body = true;
+                continue;
+            }
+            if !in_body || line.trim().is_empty() || line.trim_start().starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert!(
+                cols.len() == 2 || cols.len() == 3,
+                "第 {} 行列数不对: {line:?}",
+                lineno + 1
+            );
+            let (ch, code) = (cols[0], cols[1]);
+            assert_eq!(ch.chars().count(), 1, "第 {} 行不是单字: {ch:?}", lineno + 1);
+            assert!(
+                code.split(';').count() == 2,
+                "第 {} 行辅助码缺分隔符: {code:?}",
+                lineno + 1
+            );
+            let (main, aux) = code.split_once(';').unwrap();
+            assert!(
+                !main.is_empty() && main.chars().all(|c| c.is_ascii_lowercase()),
+                "第 {} 行小鹤码不合法: {code:?}",
+                lineno + 1
+            );
+            assert!(
+                aux.len() == 2 && aux.chars().all(|c| c.is_ascii_lowercase()),
+                "第 {} 行自然码辅码应为两位小写字母: {code:?}",
+                lineno + 1
+            );
+            assert!(
+                seen.insert((ch.to_string(), code.to_string())),
+                "第 {} 行重复条目: {ch} {code}",
+                lineno + 1
+            );
+            rows += 1;
+        }
+        assert!(rows > 30_000, "辅码条目太少（{rows}），生成器可能没跑全");
+    }
+
+    /// 小鹤双拼 + 自然码辅助码：真实引擎里验证键位、词组与辅码过滤。
+    #[test]
+    fn test_flypy_schema_input() {
+        let _slot = engine_slot();
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let shared = manifest
+            .join("..")
+            .join("xunyin-ime")
+            .join("rime")
+            .join("data");
+        // 不用系统临时目录：本机 Temp 上 Rime 的落盘会被沙箱 ACL 拒绝，
+        // 部署会卡住 5 分钟并留下一个空方案列表；target/ 下可写且可随时重建。
+        let user = test_user_dir("xunyin-ime-test-flypy");
+        let _ = std::fs::remove_dir_all(&user);
+        std::fs::create_dir_all(&user).ok();
+
+        let mut engine = RimeEngine::init(
+            &shared.to_string_lossy(),
+            &user.to_string_lossy(),
+            "xunyin-ime-test-flypy",
+        )
+        .expect("engine init failed");
+        let _ = engine.deploy();
+        for _ in 0..600 {
+            if !engine.is_maintenance_mode() && user.join("build").join("default.yaml").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        assert!(!engine.is_maintenance_mode(), "deploy did not finish");
+
+        let schemas = engine.get_schema_list();
+        assert!(
+            schemas.iter().any(|(id, _)| id == "xunyin_flypy"),
+            "方案列表里没有 xunyin_flypy: {schemas:?}"
+        );
+        assert!(engine.select_schema("xunyin_flypy"), "select_schema 失败");
+
+        let type_text = |engine: &mut RimeEngine, input: &str| {
+            engine.destroy_session();
+            assert!(engine.select_schema("xunyin_flypy"));
+            for ch in input.chars() {
+                assert!(
+                    engine.process_key(ch as i32, 0),
+                    "按键 {ch:?} 未被消费（输入 {input}）"
+                );
+            }
+            engine.get_context().expect("no context")
+        };
+
+        // 小鹤键位：hc -> 好/号…；vsgo -> 中国；nihc -> 你好
+        let ctx = type_text(&mut engine, "hc");
+        let cands: Vec<_> = ctx.candidates.iter().map(|c| c.text.clone()).collect();
+        assert!(cands.contains(&"好".to_string()), "hc 候选缺「好」: {cands:?}");
+        assert!(cands.contains(&"号".to_string()), "hc 候选缺「号」: {cands:?}");
+
+        let ctx = type_text(&mut engine, "vsgo");
+        assert_eq!(
+            ctx.candidates.first().map(|c| c.text.as_str()),
+            Some("中国"),
+            "vsgo 首选不是「中国」: {:?}",
+            ctx.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        let ctx = type_text(&mut engine, "nihc");
+        assert_eq!(
+            ctx.candidates.first().map(|c| c.text.as_str()),
+            Some("你好"),
+            "nihc 首选不是「你好」: {:?}",
+            ctx.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // ü：小鹤习惯用 v，同时保留 ju 写法。
+        for input in ["ju", "jv"] {
+            let ctx = type_text(&mut engine, input);
+            assert!(
+                ctx.candidates.iter().any(|c| c.text == "局"),
+                "{input} 候选缺「局」: {:?}",
+                ctx.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
+
+        // 零声母：小鹤直接写全拼，不能把 a/e/o 改写成 aa/ee/oo。
+        for (input, expected) in [
+            ("a", "啊"),
+            ("ai", "爱"),
+            ("an", "安"),
+            ("ang", "昂"),
+            ("ao", "奥"),
+            ("e", "额"),
+            ("ei", "诶"),
+            ("en", "恩"),
+            ("er", "儿"),
+            ("o", "哦"),
+            ("ou", "欧"),
+            // y/w 开头的零声母按“声母 + 韵母键位”走：you -> yz、wu -> wu。
+            ("yi", "一"),
+            ("yz", "有"),
+            ("wu", "五"),
+            ("wo", "我"),
+        ] {
+            let ctx = type_text(&mut engine, input);
+            assert!(
+                ctx.candidates.iter().any(|c| c.text == expected),
+                "{input} 候选缺「{expected}」: {:?}",
+                ctx.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
+
+        // 自然码辅助码：hc;nz 只留「好」，hc;kk 只留「号」，hc;wm 只留「毫」。
+        for (input, expected) in [("hc;nz", "好"), ("hc;kk", "号"), ("hc;wm", "毫")] {
+            let ctx = type_text(&mut engine, input);
+            let cands: Vec<_> = ctx.candidates.iter().map(|c| c.text.clone()).collect();
+            assert_eq!(cands, vec![expected.to_string()], "{input} 候选: {cands:?}");
+        }
+
+        // 词组里最后一个音节带辅码：nihc;nz 仍然首选「你好」。
+        let ctx = type_text(&mut engine, "nihc;nz");
+        assert_eq!(
+            ctx.candidates.first().map(|c| c.text.as_str()),
+            Some("你好"),
+            "nihc;nz 首选不是「你好」: {:?}",
+            ctx.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        engine.finalize();
+    }
+
+    /// 验证随包数据只包含迅音的方案，且 OpenCC 简化数据齐备。
     ///
-    /// 本输入法只做拼音：五笔/仓颉/双拼/笔画等方案已从随包数据中移除；方案列表里
-    /// **只有一个「迅音拼音（增强词库）」** —— 用户明确要求"输入方案只有一个迅音输入，
-    /// 没有其他"，所以这里连从前那个不带增强词库的 `xunyin_pinyin` 也不再随包。
+    /// 随包只保留迅音自己的方案：全拼「迅音拼音（增强词库）」和小鹤双拼
+    /// 「迅音小鹤（自然码辅码）」。五笔/仓颉/笔画以及 Rime 自带双拼方案均已移除，
+    /// 从前那个不带增强词库的 `xunyin_pinyin` 也不再随包。
     #[test]
     fn test_opencc_simplifier() {
         let _slot = engine_slot();
@@ -1200,7 +1396,9 @@ mod tests {
             .join("xunyin-ime")
             .join("rime")
             .join("data");
-        let user = std::env::temp_dir().join("xunyin-ime-test-user3");
+        // 每次都强制重新部署，避免旧版本编译出来的 build/ 掩盖新方案的问题。
+        let user = test_user_dir("xunyin-ime-test-user3");
+        let _ = std::fs::remove_dir_all(&user);
         std::fs::create_dir_all(&user).ok();
 
         // 数据完整性：opencc 配置与词典必须随包发布
@@ -1247,8 +1445,8 @@ mod tests {
         eprintln!("随包方案列表: {ids:?}");
         assert_eq!(
             ids,
-            vec!["xunyin_rich".to_string()],
-            "方案列表应只剩「迅音拼音（增强词库）」这一个方案"
+            vec!["xunyin_rich".to_string(), "xunyin_flypy".to_string()],
+            "方案列表应包含「迅音拼音（增强词库）」与「迅音小鹤（自然码辅码）」两个方案"
         );
 
         engine.finalize();

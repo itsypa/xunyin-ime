@@ -116,6 +116,8 @@ Write-Host "payload 组装完成: $payloadDir ($size MB)"
 $required = @(
     "xunyin-ime.exe", "rime.dll", "uninstall.exe", "THIRD_PARTY_NOTICES.md",
     "rime\data\default.yaml",
+    "rime\data\xunyin_flypy.schema.yaml",
+    "rime\data\cn_dicts\flypy_aux.dict.yaml",
     "tsf\xunyin_tsf_x64.dll", "tsf\rime.dll", "tsf\xunyin-svc.exe",
     "tsf-x86\xunyin_tsf_x86.dll", "tsf-x86\rime.dll", "tsf-x86\xunyin-svc.exe"
 )

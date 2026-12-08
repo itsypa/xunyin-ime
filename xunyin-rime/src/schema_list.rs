@@ -105,12 +105,36 @@ fn existing_order(user: &Path) -> Vec<String> {
     out
 }
 
+/// 把 `default.yaml` 里出厂 `schema_list` 的顺序取出来。
+///
+/// 用户目录还没有 `default.custom.yaml` 时以它为准：随包方案的先后顺序是产品
+/// 决定（全拼在前、小鹤在后），不能因为文件名排序把默认方案换成小鹤。
+fn packaged_order(shared: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(shared.join("default.yaml")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("- schema:") {
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            if !v.is_empty() && !out.iter().any(|x: &String| x == v) {
+                out.push(v.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// 重写用户目录的 `default.custom.yaml`：每页候选数 + 收录全部已安装方案。
 ///
 /// 返回 Ok(true) 表示文件内容有变化。已有的方案顺序会保留，新发现的追加在后面。
 pub fn sync_default_patch(shared: &Path, user: &Path, page_size: u32) -> std::io::Result<bool> {
     let found = discover(shared, user);
     let mut ids = existing_order(user);
+    if ids.is_empty() {
+        ids = packaged_order(shared);
+    }
     for s in &found {
         if !ids.iter().any(|x| *x == s.id) {
             ids.push(s.id.clone());
@@ -136,4 +160,71 @@ pub fn sync_default_patch(shared: &Path, user: &Path, page_size: u32) -> std::io
     std::fs::write(&tmp, content)?;
     std::fs::rename(&tmp, &path)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_schema(dir: &Path, id: &str, name: &str) {
+        std::fs::write(
+            dir.join(format!("{id}.schema.yaml")),
+            format!("schema:\n  schema_id: {id}\n  name: {name}\n"),
+        )
+        .unwrap();
+    }
+
+    /// 首次部署没有 `default.custom.yaml` 时，必须沿用 `default.yaml` 的出厂顺序：
+    /// 全拼在前，小鹤在后。若按文件名扫描排序，小鹤会变成默认方案。
+    #[test]
+    fn sync_keeps_packaged_schema_order_on_first_deploy() {
+        let shared = test_dir("xunyin-schema-order-shared");
+        let user = test_dir("xunyin-schema-order-user");
+        std::fs::write(
+            shared.join("default.yaml"),
+            "schema_list:\n  - schema: xunyin_rich\n  - schema: xunyin_flypy\n",
+        )
+        .unwrap();
+        write_schema(&shared, "xunyin_flypy", "迅音小鹤");
+        write_schema(&shared, "xunyin_rich", "迅音全拼");
+
+        assert!(sync_default_patch(&shared, &user, 7).unwrap());
+        let text = std::fs::read_to_string(user.join("default.custom.yaml")).unwrap();
+        let rich = text.find("schema: xunyin_rich").expect("缺 xunyin_rich");
+        let flypy = text.find("schema: xunyin_flypy").expect("缺 xunyin_flypy");
+        assert!(rich < flypy, "出厂顺序被改成了：\n{text}");
+        assert!(text.contains("page_size: 7"));
+
+        // 第二次同步内容一致，不再重写（避免每次启动都触发重新部署）。
+        assert!(!sync_default_patch(&shared, &user, 7).unwrap());
+    }
+
+    /// 用户已经排过序时保留用户顺序，新方案只追加在后面。
+    #[test]
+    fn sync_appends_new_schema_after_existing_order() {
+        let shared = test_dir("xunyin-schema-append-shared");
+        let user = test_dir("xunyin-schema-append-user");
+        write_schema(&shared, "xunyin_flypy", "迅音小鹤");
+        write_schema(&shared, "xunyin_rich", "迅音全拼");
+        std::fs::write(
+            user.join("default.custom.yaml"),
+            "patch:\n  schema_list:\n    - schema: xunyin_flypy\n",
+        )
+        .unwrap();
+
+        assert!(sync_default_patch(&shared, &user, 9).unwrap());
+        let text = std::fs::read_to_string(user.join("default.custom.yaml")).unwrap();
+        let flypy = text.find("schema: xunyin_flypy").expect("缺 xunyin_flypy");
+        let rich = text.find("schema: xunyin_rich").expect("缺 xunyin_rich");
+        assert!(flypy < rich, "用户顺序被改成了：\n{text}");
+    }
 }

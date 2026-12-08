@@ -1,0 +1,42 @@
+# Rime dictionary
+# encoding: utf-8
+#
+# 迅音小鹤双拼词库：直接复用迅音全拼词库的 28 张表，
+# 由 xunyin_flypy.schema.yaml 的 speller/algebra 在编译 prism 时转成小鹤双拼；
+# 末尾追加自然码辅助码单字表（码形如 `hc;nz`）。
+---
+name: rime_xunyin_flypy
+version: "2026.12.07"
+import_tables:
+  - cn_dicts/8105     # 字表
+  - cn_dicts/41448    # 大字表
+  - cn_dicts/base     # 基础词库
+  - cn_dicts/ext      # 扩展词库
+  - cn_dicts/others   # 一些杂项
+  - cn_dicts/corrections # 错音错字提示
+  - cn_dicts/flypy_aux   # 自然码辅助码（单字，小鹤码;辅码）
+
+  # 细胞词库
+  - cn_dicts_cell/medication
+  - cn_dicts_cell/industry_product
+  - cn_dicts_cell/exthot
+  - cn_dicts_cell/chess
+  - cn_dicts_cell/chess2
+  - cn_dicts_cell/animal
+  - cn_dicts_cell/game
+  - cn_dicts_cell/idiom
+  - cn_dicts_cell/sport
+  - cn_dicts_cell/media
+  - cn_dicts_cell/shulihua
+  - cn_dicts_cell/food
+  - cn_dicts_cell/inputmethod
+  - cn_dicts_cell/history
+  - cn_dicts_cell/place
+  - cn_dicts_cell/geography
+  - cn_dicts_cell/name2
+  - cn_dicts_cell/literature
+  - cn_dicts_cell/music
+  - cn_dicts_cell/computer
+  - cn_dicts_cell/composite
+  - cn_dicts_cell/name
+...

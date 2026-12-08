@@ -415,11 +415,21 @@ impl CachedConfig {
 mod tests {
     use super::*;
 
+    /// 测试用工作目录：不要用系统 Temp（部分环境的 Temp 对沙箱进程只读）。
+    fn test_base(name: &str) -> PathBuf {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
     /// 安装器写下的数据目录必须被认：否则安装时选的 `D:\...\Data` 是摆设，
     /// 数据仍旧跑回 C 盘 AppData（用户在实机安装里踩过这个坑）。
     #[test]
     fn reads_installed_data_dir_conf() {
-        let base = std::env::temp_dir().join(format!("xunyin-cfgtest-{}", std::process::id()));
+        let base = test_base("xunyin-cfgtest");
         let dir = base.join("com.xunyin.ime");
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -532,8 +542,7 @@ mod tests {
     /// 这里锁住「不需要补丁 → 文件被删掉」和「内容一致 → 不重写（不触发重建）」。
     #[test]
     fn sync_schema_patch_writes_and_removes() {
-        let base_dir =
-            std::env::temp_dir().join(format!("xunyin-patch-test-{}", std::process::id()));
+        let base_dir = test_base("xunyin-patch-test");
         let user = base_dir.join("user");
         std::fs::create_dir_all(&user).unwrap();
 

@@ -1,0 +1,247 @@
+# 迅音小鹤双拼（自然码辅助码）
+#
+# 小鹤双拼：双拼键位按小鹤方案（iu->q、ei->w、uan->r、ue->t、un->y、sh->u、
+# ch->i、zh->v、uo->o、ie->p、ong/iong->s、ing/uai->k、ai->d、en->f、eng->g、
+# iang/uang->l、ang->h、ian->m、an->j、ou->z、ia/ua->x、iao->n、ao->c、ui->v、
+# in->b）。
+#
+# 自然码辅助码：在小鹤码后加 `;` 和两位自然码辅助码，例如「好」= hc;nz、
+# 「号」= hc;kk。辅助码表由 tools/gen-flypy-aux.py 从自然码 2000 生成，
+# 只对单字生效；加上辅助码后会过滤掉同音字，只留下该辅码对应的字。
+---
+schema:
+  schema_id: xunyin_flypy
+  name: 迅音小鹤（自然码辅码）
+  version: "0.1"
+  description: |
+    迅音输入法：小鹤双拼 + 自然码辅助码。
+    双拼输入；单字可加两位自然码辅助码精确选字（如 hc;nz = 好）。
+
+switches:
+  - name: ascii_mode
+    reset: 0
+    states: [ 中文, 英文 ]
+  - name: full_shape
+    states: [ 半角, 全角 ]
+  - name: ascii_punct
+    states: [ 。，, ．， ]
+  - name: simplification
+    reset: 1
+    states: [ 繁体, 简体 ]
+
+engine:
+  processors:
+    - ascii_composer
+    - recognizer
+    - key_binder
+    - speller
+    - punctuator
+    - selector
+    - navigator
+    - express_editor
+  segmentors:
+    - ascii_segmentor
+    - matcher
+    - abc_segmentor
+    - punct_segmentor
+    - fallback_segmentor
+  translators:
+    - punct_translator
+    - script_translator
+    - table_translator@custom_phrase
+    - table_translator@import_dict
+    - table_translator@melt_eng
+    - table_translator@cn_en
+    - table_translator@emoji
+  filters:
+    - simplifier
+    - uniquifier
+
+# 主翻译器，小鹤双拼（挂载 rime_xunyin_flypy 词库）
+translator:
+  enable_user_dict: true
+  user_dict: rime_xunyin_flypy
+  db_class: tabledb
+  max_homophones: 8
+  max_homographs: 8
+  max_sentences: 3
+  dictionary: rime_xunyin_flypy
+  initial_quality: 1.2
+  comment_format:
+    - xform/^.+$//
+
+# 次翻译器，英文
+melt_eng:
+  dictionary: melt_eng
+  enable_sentence: false
+  enable_user_dict: false
+  initial_quality: 0.7
+  comment_format:
+    - xform/.*//
+
+# 中英混合词汇（小鹤编码版）
+cn_en:
+  dictionary: ""
+  user_dict: en_dicts/cn_en_flypy
+  db_class: stabledb
+  enable_completion: true
+  enable_sentence: false
+  initial_quality: 0.1
+  comment_format:
+    - xform/^.+$//
+
+# 自定义短语
+custom_phrase:
+  dictionary: ""
+  user_dict: custom_phrase
+  db_class: tabledb
+  enable_completion: false
+  enable_sentence: false
+  initial_quality: 99
+
+# 批量导入的词库
+import_dict:
+  dictionary: ""
+  user_dict: import_dict
+  db_class: tabledb
+  enable_completion: false
+  enable_sentence: false
+  initial_quality: -1
+
+# Emoji 快捷输入（本地词库）
+emoji:
+  dictionary: emoji
+  enable_user_dict: false
+  enable_sentence: false
+  enable_completion: false
+  initial_quality: 0.4
+
+punctuator:
+  full_shape:
+    " ": { commit: "　" }
+    ",": { commit: "，" }
+    ".": { commit: "。" }
+    "?": { commit: "？" }
+    "!": { commit: "！" }
+    ";": { commit: "；" }
+    ":": { commit: "：" }
+    "'": { pair: ["‘", "’"] }
+    '"': { pair: ["“", "”"] }
+    "(": { commit: "（" }
+    ")": { commit: "）" }
+    "[": { commit: "[" }
+    "]": { commit: "]" }
+    "{": { commit: "{" }
+    "}": { commit: "}" }
+    "<": [《, 〈, «]
+    ">": [》, 〉, »]
+    "/": { commit: "、" }
+    "\\": { commit: "、" }
+    "|": ["|", ｜, '§']
+    "$": ["$", ￥, '€', '£']
+    "^": ["^", ……]
+    "~": ["~", ～, 〰]
+    "@": ["@", ＠]
+    "#": ["#", ＃]
+    "&": ["&", ＆]
+    "*": ["*", ＊, ・, ×, ※]
+    "_": ["_", ——]
+    "+": ["+", ＋]
+    "=": ["=", ＝]
+    "%": ["%", ％, '°']
+    "`": ["`", ｀]
+  half_shape:
+    ",": { commit: "，" }
+    ".": { commit: "。" }
+    "?": { commit: "？" }
+    "!": { commit: "！" }
+    ";": { commit: "；" }
+    ":": { commit: "：" }
+    "'": { pair: ["‘", "’"] }
+    '"': { pair: ["“", "”"] }
+    "(": { commit: "（" }
+    ")": { commit: "）" }
+    "[": { commit: "[" }
+    "]": { commit: "]" }
+    "{": { commit: "{" }
+    "}": { commit: "}" }
+    "<": [《, 〈, «]
+    ">": [》, 〉, »]
+    "/": { commit: "、" }
+    "\\": { commit: "、" }
+    "|": ["|", ｜, '§']
+    "$": ["$", ￥, '€', '£']
+    "^": ["^", ……]
+    "~": ["~", ～, 〰]
+    "@": ["@", ＠]
+    "#": ["#", ＃]
+    "&": ["&", ＆]
+    "*": ["*", ＊, ・, ×, ※]
+    "_": ["_", ——]
+    "+": ["+", ＋]
+    "=": ["=", ＝]
+    "%": ["%", ％, '°']
+    "`": ["`", ｀]
+
+recognizer:
+  import_preset: default
+  patterns:
+    email: "^[a-z][-_.0-9a-z]*@.*$"
+    uppercase: "[A-Z][-_+.'0-9A-Za-z]*$"
+    url: "^(www[.]|https?:|ftp:|mailto:).*$|^[a-z]+[.].+$"
+
+key_binder:
+  import_preset: default
+  bindings:
+    - { when: has_menu, accept: bracketleft, send: Page_Up }
+    - { when: has_menu, accept: bracketright, send: Page_Down }
+
+speller:
+  # `;` 是辅助码分隔符，必须进 alphabet；但不要进 initials，
+  # 否则 `;` 会被当成新的音节开头。
+  alphabet: zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA;
+  initials: zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA
+  delimiter: " '"
+  algebra:
+    # 只给纯拼音音节加 @ 标记；已经带 `;` 的辅码条目原样保留。
+    - xform/^([a-z]+)$/@$1/
+    # 小鹤的零声母直接写全拼（a/ai/an/ang/e/ei/en/eng/er/o/ou），
+    # 不要再补一个首字母：否则 a/e/o 会变成 aa/ee/oo，ang 也会丢字。
+    # ü 用小鹤的 v：ju/jv 都能打。
+    - derive/^@([jqxy])u$/@$1v/
+    # 小鹤韵母键位（规则都锚定 @ 前缀，避免误伤辅码条目）
+    - xform/^@(.*)iu$/@$1Q/
+    - xform/^@(.*)(.)ei$/@$1$2W/
+    - xform/^@(.*)uan$/@$1R/
+    - xform/^@(.*)[uv]e$/@$1T/
+    - xform/^@(.*)un$/@$1Y/
+    - xform/^@sh/@U/
+    - xform/^@ch/@I/
+    - xform/^@zh/@V/
+    - xform/^@(.*)uo$/@$1O/
+    - xform/^@(.*)ie$/@$1P/
+    - xform/^@(.*)i?ong$/@$1S/
+    - xform/^@(.*)(ing|uai)$/@$1K/
+    - xform/^@(.*)(.)ai$/@$1$2D/
+    - xform/^@(.*)(.)en$/@$1$2F/
+    - xform/^@(.*)(.)eng$/@$1$2G/
+    - xform/^@(.*)[iu]ang$/@$1L/
+    - xform/^@(.*)(.)ang$/@$1$2H/
+    - xform/^@(.*)ian$/@$1M/
+    - xform/^@(.*)(.)an$/@$1$2J/
+    - xform/^@(.*)(.)ou$/@$1$2Z/
+    - xform/^@(.*)[iu]a$/@$1X/
+    - xform/^@(.*)iao$/@$1N/
+    - xform/^@(.*)(.)ao$/@$1$2C/
+    - xform/^@(.*)ui$/@$1V/
+    - xform/^@(.*)(.)in$/@$1B/
+    - xlit/ABCDEFGHIJKLMNOPQRSTUVWXYZ/abcdefghijklmnopqrstuvwxyz/
+    - xform/^@//
+    # `hc;nz` -> `hc;n` + `hc`；只加辅助码的前缀和去掉辅助码的整音节，
+    # 不生成其它前缀，避免把 `hc;n` 误当成 `h`、`hc;` 等。
+    - derive/^([a-z]+);([a-z])[a-z]$/$1;$2/
+    - derive/^([a-z]+);[a-z]+$/$1/
+
+simplifier:
+  option_name: simplification
+  opencc_config: t2s.json
