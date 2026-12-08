@@ -95,10 +95,24 @@ impl Logic {
                     false
                 }
             };
-            if patch_changed {
+            // 方案清单也要自检：升级安装带着旧 `default.custom.yaml`（只列了全拼）
+            // 时，小鹤即使已经在数据目录里也不会出现在方案菜单里。补进清单后必须
+            // 重建索引，否则引擎注册表里仍然没有它。
+            let list_changed = match xunyin_rime::schema_list::sync_default_patch(
+                &shared,
+                &user,
+                cfg.input.page_size,
+            ) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    crate::log(format!("方案清单同步失败：{e}"));
+                    false
+                }
+            };
+            if patch_changed || list_changed {
                 // 旧索引已经和配置对不上：跳过"先建一个旧引擎"，直接走重建流程，
                 // 重建期间按键照旧放行给宿主（与手动「重新部署」同一条路径）。
-                crate::log("方案补丁与配置不一致：已按配置修正，开始重建索引");
+                crate::log("方案补丁/清单与配置不一致：已修正，开始重建索引");
                 if let Some((shared, user)) = self.begin_redeploy() {
                     std::thread::spawn(move || {
                         let ok = Logic::deploy_redeploy(&shared, &user);

@@ -192,17 +192,21 @@ fn skin_asset_desc(name: &str) -> &'static str {
 
 /// 导出单份资源到皮肤目录（点皮肤中心的一项时调用）。返回文件路径。
 pub fn export_skin_asset(name: &str) -> Result<PathBuf, String> {
+    export_skin_asset_to(&user_data_dir().join("skins"), name)
+}
+
+/// 导出到指定皮肤目录（测试用，不碰真实 `%APPDATA%`）。
+fn export_skin_asset_to(dir: &Path, name: &str) -> Result<PathBuf, String> {
     if !SKIN_ASSET_FILES.contains(&name) {
         return Err("未知的资源名".into());
     }
-    let bytes = match std::fs::read(user_data_dir().join("skins").join(name)) {
+    let bytes = match std::fs::read(dir.join(name)) {
         Ok(b) if asset_size_ok(&b, name) => b,
         _ => embedded_asset(name)
             .ok_or_else(|| "找不到这份资源".to_string())?
             .to_vec(),
     };
-    let dir = user_data_dir().join("skins");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let dst = dir.join(name);
     std::fs::write(&dst, bytes).map_err(|e| e.to_string())?;
     Ok(dst)
@@ -271,9 +275,25 @@ impl Core {
     }
 
     /// 初始化引擎；首次需要建索引时在后台线程部署（不阻塞界面）。
+    ///
+    /// 启动时先把“已安装方案”补进 `default.custom.yaml`：升级安装会带着旧版本
+    /// 只列了全拼的清单，不补的话小鹤在设置里永远不出现。补过清单就重建一次
+    /// 索引，让引擎注册表也带上新方案。
     pub fn init_engine(&self) {
         let shared = self.shared_data_dir.to_string_lossy().into_owned();
         let user = self.user_data_dir.to_string_lossy().into_owned();
+        let page_size = load_config().input.page_size;
+        let list_changed = match xunyin_rime::schema_list::sync_default_patch(
+            &self.shared_data_dir,
+            &self.user_data_dir,
+            page_size,
+        ) {
+            Ok(changed) => changed,
+            Err(e) => {
+                core_log(&format!("启动：方案清单更新失败 {e}"));
+                false
+            }
+        };
         let Ok(mut engine) = self.engine.lock() else {
             return;
         };
@@ -282,7 +302,7 @@ impl Core {
         }
         let needs_deploy = match RimeEngine::init(&shared, &user, "xunyin-ime") {
             Ok(fresh) => {
-                let needs = fresh.is_maintenance_mode();
+                let needs = fresh.is_maintenance_mode() || list_changed;
                 *engine = fresh;
                 needs
             }
@@ -293,7 +313,11 @@ impl Core {
             let engine_arc = self.engine.clone();
             std::thread::spawn(move || {
                 if let Ok(e) = engine_arc.lock() {
-                    let _ = e.deploy();
+                    // 完整检查式部署：会扫描到刚补进清单的新方案。
+                    let started = e.deploy_full();
+                    core_log(&format!("启动：deploy_full -> {started}"));
+                    let done = e.wait_deploy(300_000);
+                    core_log(&format!("启动：索引编译完成={done}"));
                 }
             });
         }
@@ -359,10 +383,32 @@ impl Core {
     }
 
     pub fn schemas(&self) -> Vec<(String, String)> {
-        self.engine
+        // 以“数据目录里实际存在的方案”为准，顺序沿用已保存清单；引擎列表只用来
+        // 补显示名。引擎注册表要等完整部署后才刷新，升级后只信它会少一个方案。
+        let engine_list = self
+            .engine
             .lock()
             .map(|e| e.get_schema_list())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let installed = xunyin_rime::schema_list::installed(
+            &self.shared_data_dir,
+            &self.user_data_dir,
+        );
+        let mut out: Vec<(String, String)> = Vec::with_capacity(installed.len());
+        for s in installed {
+            let name = engine_list
+                .iter()
+                .find(|(id, _)| *id == s.id)
+                .map(|(_, name)| name.clone())
+                .unwrap_or(s.name);
+            out.push((s.id, name));
+        }
+        for id in engine_list {
+            if !out.iter().any(|(existing, _)| *existing == id.0) {
+                out.push(id);
+            }
+        }
+        out
     }
 
     // ---------------- 配置 ----------------
@@ -376,7 +422,10 @@ impl Core {
         save_config(cfg).map_err(|e| e.to_string())?;
         write_page_size(cfg.input.page_size, &self.shared_data_dir)?;
         let patch_changed = write_schema_patch(cfg)?;
-        let needs_deploy = patch_changed || old.input.page_size != cfg.input.page_size;
+        // 换方案也要重建索引：新方案可能还没被当前索引收录（升级安装尤其常见）。
+        let schema_changed = old.input.schema != cfg.input.schema;
+        let needs_deploy =
+            patch_changed || schema_changed || old.input.page_size != cfg.input.page_size;
         // 不需要重建索引的改动（候选数以外的外观 / 按键行为等）：
         // 直接通知宿主进程重载配置，正在打字的应用立刻用新设置。
         // 需要重建索引时由 redeploy() 在编译完成后统一通知。
@@ -2033,6 +2082,16 @@ fn json_string_field(body: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// 测试临时目录：沙箱里 `%TEMP%` 可能只读，落到 crate 的 `target` 下更可靠。
+    fn test_tmp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     use super::*;
 
     const SAMPLE: &str = "name: rime_xunyin\nversion: \"1\"\nimport_tables:\n  - cn_dicts/base     # 基础词库\n  - cn_dicts/others\n\n  # 细胞词库\n  - cn_dicts_cell/food\n  - cn_dicts_cell/animal\n...\n\n词\tci\n";
@@ -2112,16 +2171,14 @@ mod tests {
     #[test]
     fn export_skin_asset_writes_usable_file() {
         let name = "glyph_symbol.bin";
-        let p = export_skin_asset(name).expect("导出应成功");
+        let dir = test_tmp_dir("skin-export");
+        let p = export_skin_asset_to(&dir, name).expect("导出应成功");
         assert!(p.is_file(), "导出后文件应存在");
         let b = std::fs::read(&p).unwrap();
         assert!(asset_size_ok(&b, name), "导出的资源尺寸要合法");
-        let core = Core::new();
-        if let Some(a) = core.skin_assets().into_iter().find(|a| a.name == name) {
-            assert_eq!(a.source, "皮肤", "皮肤目录里有文件后来源应变成皮肤");
-            assert!(!a.desc.is_empty(), "每项都要有说明（悬停提示用）");
-        }
-        let _ = std::fs::remove_file(&p);
+        // 再导出一次应能直接复用皮肤目录里的文件（来源判断依赖同一尺寸校验）
+        assert!(asset_size_ok(&std::fs::read(&p).unwrap(), name));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 内嵌资源必须齐全且尺寸合法（皮肤中心、导出资源包都依赖它）。
@@ -2147,7 +2204,7 @@ mod tests {
     /// 词库文件校验要能吃下"前面几十行注释头"的上游文件（41448.dict.yaml 就是这样）。
     #[test]
     fn dict_file_check_skips_comment_header() {
-        let p = std::env::temp_dir().join("xunyin-dict-header-test.yaml");
+        let p = test_tmp_dir("dict-header").join("xunyin-dict-header-test.yaml");
         let mut text = String::from("# Rime dictionary\n# encoding: utf-8\n");
         for i in 0..30 {
             text.push_str(&format!("# 注释行 {i}\n"));

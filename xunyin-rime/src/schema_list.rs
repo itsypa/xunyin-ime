@@ -126,16 +126,36 @@ fn packaged_order(shared: &Path) -> Vec<String> {
     out
 }
 
-/// 重写用户目录的 `default.custom.yaml`：每页候选数 + 收录全部已安装方案。
+/// 当前“应该出现在方案下拉框里”的完整清单：沿用已保存顺序，新发现的追加在
+/// 后面；用户目录还没有清单时按出厂 `default.yaml` 的顺序。
 ///
-/// 返回 Ok(true) 表示文件内容有变化。已有的方案顺序会保留，新发现的追加在后面。
-pub fn sync_default_patch(shared: &Path, user: &Path, page_size: u32) -> std::io::Result<bool> {
+/// 设置中心直接用它画下拉框，而不是只问引擎：引擎的方案注册表在完整部署后
+/// 才会刷新，升级安装（旧 `default.custom.yaml` 只列了全拼）时会出现“数据目录
+/// 里已经有小鹤，但设置里选不到”的假象。
+pub fn installed(shared: &Path, user: &Path) -> Vec<SchemaInfo> {
     let found = discover(shared, user);
+    ordered_ids(shared, user, &found)
+        .into_iter()
+        .map(|id| {
+            found
+                .iter()
+                .find(|s| s.id == id)
+                .cloned()
+                .unwrap_or_else(|| SchemaInfo {
+                    name: id.clone(),
+                    id,
+                })
+        })
+        .collect()
+}
+
+/// 清单顺序：已有顺序 → 出厂顺序（首次）→ 追加新发现的方案。
+fn ordered_ids(shared: &Path, user: &Path, found: &[SchemaInfo]) -> Vec<String> {
     let mut ids = existing_order(user);
     if ids.is_empty() {
         ids = packaged_order(shared);
     }
-    for s in &found {
+    for s in found {
         if !ids.iter().any(|x| *x == s.id) {
             ids.push(s.id.clone());
         }
@@ -144,6 +164,15 @@ pub fn sync_default_patch(shared: &Path, user: &Path, page_size: u32) -> std::io
     if ids.is_empty() {
         ids.push("xunyin_rich".to_string());
     }
+    ids
+}
+
+/// 重写用户目录的 `default.custom.yaml`：每页候选数 + 收录全部已安装方案。
+///
+/// 返回 Ok(true) 表示文件内容有变化。已有的方案顺序会保留，新发现的追加在后面。
+pub fn sync_default_patch(shared: &Path, user: &Path, page_size: u32) -> std::io::Result<bool> {
+    let found = discover(shared, user);
+    let ids = ordered_ids(shared, user, &found);
     let mut content = String::from("patch:\n");
     content.push_str(&format!("  menu/page_size: {}\n", page_size.clamp(1, 20)));
     content.push_str("  schema_list:\n");
@@ -206,6 +235,26 @@ mod tests {
 
         // 第二次同步内容一致，不再重写（避免每次启动都触发重新部署）。
         assert!(!sync_default_patch(&shared, &user, 7).unwrap());
+    }
+
+    /// 升级安装：旧 `default.custom.yaml` 只列了全拼，数据目录里新增的小鹤
+    /// 也要出现在设置下拉框里，且顺序保持全拼在前。
+    #[test]
+    fn installed_includes_new_schema_despite_stale_user_list() {
+        let shared = test_dir("xunyin-schema-installed-shared");
+        let user = test_dir("xunyin-schema-installed-user");
+        write_schema(&shared, "xunyin_flypy", "迅音小鹤");
+        write_schema(&shared, "xunyin_rich", "迅音全拼");
+        std::fs::write(
+            user.join("default.custom.yaml"),
+            "patch:\n  schema_list:\n    - schema: xunyin_rich\n",
+        )
+        .unwrap();
+
+        let list = installed(&shared, &user);
+        let ids: Vec<&str> = list.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["xunyin_rich", "xunyin_flypy"]);
+        assert_eq!(list[1].name, "迅音小鹤");
     }
 
     /// 用户已经排过序时保留用户顺序，新方案只追加在后面。
