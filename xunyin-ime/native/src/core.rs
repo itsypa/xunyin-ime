@@ -396,11 +396,17 @@ impl Core {
         );
         let mut out: Vec<(String, String)> = Vec::with_capacity(installed.len());
         for s in installed {
-            let name = engine_list
-                .iter()
-                .find(|(id, _)| *id == s.id)
-                .map(|(_, name)| name.clone())
-                .unwrap_or(s.name);
+            // 显示名以方案文件为准：改名后不必等重建索引就能在设置里看到新名字；
+            // 方案文件读不到名字时才退回引擎注册表。
+            let name = if s.name.is_empty() {
+                engine_list
+                    .iter()
+                    .find(|(id, _)| *id == s.id)
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_default()
+            } else {
+                s.name
+            };
             out.push((s.id, name));
         }
         for id in engine_list {

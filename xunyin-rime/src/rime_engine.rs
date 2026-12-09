@@ -1385,7 +1385,7 @@ mod tests {
     /// 验证随包数据只包含迅音的方案，且 OpenCC 简化数据齐备。
     ///
     /// 随包只保留迅音自己的方案：全拼「迅音拼音（增强词库）」和小鹤双拼
-    /// 「迅音小鹤（自然码辅码）」。五笔/仓颉/笔画以及 Rime 自带双拼方案均已移除，
+    /// 「小鹤双拼」。五笔/仓颉/笔画以及 Rime 自带双拼方案均已移除，
     /// 从前那个不带增强词库的 `xunyin_pinyin` 也不再随包。
     #[test]
     fn test_opencc_simplifier() {
@@ -1446,7 +1446,7 @@ mod tests {
         assert_eq!(
             ids,
             vec!["xunyin_rich".to_string(), "xunyin_flypy".to_string()],
-            "方案列表应包含「迅音拼音（增强词库）」与「迅音小鹤（自然码辅码）」两个方案"
+            "方案列表应包含「迅音拼音（增强词库）」与「小鹤双拼」两个方案"
         );
 
         engine.finalize();

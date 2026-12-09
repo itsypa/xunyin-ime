@@ -223,7 +223,7 @@ mod tests {
             "schema_list:\n  - schema: xunyin_rich\n  - schema: xunyin_flypy\n",
         )
         .unwrap();
-        write_schema(&shared, "xunyin_flypy", "迅音小鹤");
+        write_schema(&shared, "xunyin_flypy", "小鹤双拼");
         write_schema(&shared, "xunyin_rich", "迅音全拼");
 
         assert!(sync_default_patch(&shared, &user, 7).unwrap());
@@ -243,7 +243,7 @@ mod tests {
     fn installed_includes_new_schema_despite_stale_user_list() {
         let shared = test_dir("xunyin-schema-installed-shared");
         let user = test_dir("xunyin-schema-installed-user");
-        write_schema(&shared, "xunyin_flypy", "迅音小鹤");
+        write_schema(&shared, "xunyin_flypy", "小鹤双拼");
         write_schema(&shared, "xunyin_rich", "迅音全拼");
         std::fs::write(
             user.join("default.custom.yaml"),
@@ -254,7 +254,7 @@ mod tests {
         let list = installed(&shared, &user);
         let ids: Vec<&str> = list.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["xunyin_rich", "xunyin_flypy"]);
-        assert_eq!(list[1].name, "迅音小鹤");
+        assert_eq!(list[1].name, "小鹤双拼");
     }
 
     /// 用户已经排过序时保留用户顺序，新方案只追加在后面。
@@ -262,7 +262,7 @@ mod tests {
     fn sync_appends_new_schema_after_existing_order() {
         let shared = test_dir("xunyin-schema-append-shared");
         let user = test_dir("xunyin-schema-append-user");
-        write_schema(&shared, "xunyin_flypy", "迅音小鹤");
+        write_schema(&shared, "xunyin_flypy", "小鹤双拼");
         write_schema(&shared, "xunyin_rich", "迅音全拼");
         std::fs::write(
             user.join("default.custom.yaml"),

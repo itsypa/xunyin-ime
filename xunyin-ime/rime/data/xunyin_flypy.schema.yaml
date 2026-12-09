@@ -1,4 +1,4 @@
-# 迅音小鹤双拼（自然码辅助码）
+# 小鹤双拼（自然码辅助码）
 #
 # 小鹤双拼：双拼键位按小鹤方案（iu->q、ei->w、uan->r、ue->t、un->y、sh->u、
 # ch->i、zh->v、uo->o、ie->p、ong/iong->s、ing/uai->k、ai->d、en->f、eng->g、
@@ -11,7 +11,7 @@
 ---
 schema:
   schema_id: xunyin_flypy
-  name: 迅音小鹤（自然码辅码）
+  name: 小鹤双拼
   version: "0.1"
   description: |
     迅音输入法：小鹤双拼 + 自然码辅助码。
