@@ -1380,8 +1380,19 @@ fn test_key(shared: &Arc<Mutex<SharedState>>, vk: u32, lparam: usize) -> bool {
         if full {
             return true; // 全角模式：数字/标点由 Rime 转成全角字符
         }
-        // 中文·半角·未组合：数字、空格、`-`、`=` 原样交给应用
-        if is_literal_key(vk) {
+        // 中文·英文标点（ascii_punct）：Rime 会放行标点，让应用直接按 ASCII 上屏；
+        // 这里也别声明接管，否则资源管理器等宿主会收不到按键。字母不受影响，
+        // 照常进 Rime 打拼音。
+        let punct_key = key::vk_to_punct(vk, shift).is_some()
+            || key::vk_to_char(vk, shift).is_some_and(|c| !c.is_ascii_alphanumeric());
+        if punct_key && cached_cfg().input.ascii_punct {
+            return false;
+        }
+        // 中文·半角·未组合：数字、空格、`-`、`=` 原样交给应用；
+        // 但按着 Shift 时它们打出的是标点（Shift+9 = `(`、Shift+0 = `)`、
+        // Shift+- = `_` 等），必须交给 Rime 的 punctuator 转成中文标点，
+        // 否则中文模式下括号会变成半角。
+        if is_literal_key(vk, shift) {
             return false;
         }
         return true;
@@ -1392,16 +1403,15 @@ fn test_key(shared: &Arc<Mutex<SharedState>>, vk: u32, lparam: usize) -> bool {
     false
 }
 
-/// 中文·半角·未组合时要原样交给应用的按键：数字、空格、`-`、`=`。
+/// 中文·半角·未组合时要原样交给应用的按键：数字、空格、`-`、`=`（不带 Shift）。
 ///
 /// 这几颗键输入法在未组合时不会消费它们：数字只有组合中才选词，`-`/`=` 只有组合中
 /// 才翻页。声明接管只会让宿主收不到按键（见 [`test_key`] 的说明）。
-fn is_literal_key(vk: u32) -> bool {
-    (0x30..=0x39).contains(&vk)        // 主键盘 1-0
+fn is_literal_key(vk: u32, shift: bool) -> bool {
+    ((0x30..=0x39).contains(&vk) && !shift) // 主键盘 1-0；带 Shift 时是上档标点
         || (0x60..=0x69).contains(&vk) // 小键盘 1-0（0x60 是小键盘 0）
         || vk == 0x20                  // 空格
-        || vk == 0xBD                  // -
-        || vk == 0xBB // =
+        || ((vk == 0xBD || vk == 0xBB) && !shift) // `-` / `=`；带 Shift 时是 `_` / `+`
 }
 
 fn lock_error<T>(_: std::sync::PoisonError<T>) -> windows_core::Error {
@@ -1869,6 +1879,22 @@ mod tests {
         assert!(!is_dunhao_key(0xBF, true), "Shift+/ 是问号，不能当顿号吃掉");
         assert!(!is_dunhao_key(0xDC, true), "Shift+\\ 是竖线");
         assert!(!is_dunhao_key(0xBE, false), "句号键不是顿号键");
+    }
+
+    /// 中文半角未组合时：普通数字/空格/-/= 原样透传；带 Shift 的标点键要交给 Rime。
+    #[test]
+    fn literal_key_excludes_shifted_punctuation() {
+        assert!(is_literal_key(0x39, false), "数字 9 无 Shift 应透传");
+        assert!(is_literal_key(0x30, false), "数字 0 无 Shift 应透传");
+        assert!(!is_literal_key(0x39, true), "Shift+9 是 (，不能透传成半角");
+        assert!(!is_literal_key(0x30, true), "Shift+0 是 )，不能透传成半角");
+        assert!(!is_literal_key(0x31, true), "Shift+1 是 !");
+        assert!(is_literal_key(0xBD, false), "- 无 Shift 应透传");
+        assert!(is_literal_key(0xBB, false), "= 无 Shift 应透传");
+        assert!(!is_literal_key(0xBD, true), "Shift+- 是 _");
+        assert!(!is_literal_key(0xBB, true), "Shift+= 是 +");
+        assert!(is_literal_key(0x20, true), "空格始终透传");
+        assert!(is_literal_key(0x60, true), "小键盘 0 始终透传");
     }
 
     #[test]
