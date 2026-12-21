@@ -10,7 +10,7 @@
 use xunyin_rime::keycode::{char_keycode, is_dunhao_key, vk_to_punct};
 use xunyin_rime::preedit::{build as build_preedit, format as format_preedit, move_caret};
 use xunyin_rime::RimeEngine;
-use xunyin_rime::{assoc, blocklist, phrases, quick_input};
+use xunyin_rime::{assist, assoc, blocklist, hotwords, phrases, quick_input};
 use std::collections::HashMap;
 
 /// 一次按键的处理结果。类型定义在共享 crate 里（xunyin-rime::svc_proto::Reply），
@@ -49,6 +49,10 @@ pub struct Logic {
     last_commit: Option<(String, std::time::Instant)>,
     /// 联想候选
     assoc_followers: Vec<String>,
+    /// 长句预测候选（由最近两次上屏组成的上下文预测）
+    predict_followers: Vec<String>,
+    /// 再上一次上屏（用于长句上下文预测；超时则清空）
+    second_last_commit: Option<String>,
     /// 客户端 DLL 是否支持「部分选词继续组合」（hello 里的 partial_select）。
     /// 老 DLL 只认「选了哪条就上屏哪条」，回空 commit 会把它的组合串清掉。
     client_partial: HashMap<u32, bool>,
@@ -69,6 +73,8 @@ impl Logic {
             web: None,
             last_commit: None,
             assoc_followers: Vec::new(),
+            predict_followers: Vec::new(),
+            second_last_commit: None,
             client_partial: HashMap::new(),
         }
     }
@@ -476,26 +482,81 @@ impl Logic {
         self.client_app.insert(client, name);
     }
 
-    /// 上屏后：学习「上一词 → 本词」，并把联想候选摆进叠加区（DLL 直接显示）。
+    /// 上屏后学习：记录「上一词 → 本词」与「前两词上下文 → 本词」，并计算联想/长句预测。
+    fn record_commit(&mut self, commit: &str, cfg: &xunyin_rime::XunyinConfig) {
+        if commit.is_empty() {
+            return;
+        }
+        // 隐私模式只影响「是否写入」：已有联想表仍可用于只读提示，
+        // 但绝不新增/更新关联词与词频（UI 承诺「不记录学习与词频」）。
+        let allow_learning = !cfg.input.private_mode;
+        let show_assoc = cfg.input.enable_assoc;
+        let show_predict = cfg.input.enable_sentence_predict;
+        let learn_assoc = show_assoc && allow_learning;
+        let learn_predict = show_predict && allow_learning;
+        let old_last = self.last_commit.take();
+        let fresh_prev = old_last
+            .as_ref()
+            .filter(|(_, t)| t.elapsed() < std::time::Duration::from_secs(5));
+        if learn_assoc || learn_predict {
+            if let Some((p, _)) = fresh_prev {
+                // 关闭「词语联想」时不能偷偷把单词关系写进 assoc.txt（隐私设置要名副其实）；
+                // 长句预测只使用两词上下文自己的记录，不依赖这一条。
+                if learn_assoc {
+                    assoc::learn_and_maybe_save(p, commit);
+                }
+                if learn_predict {
+                    if let Some(second) = self.second_last_commit.as_ref() {
+                        let ctx = format!("{second} {p}");
+                        if ctx.chars().count() <= 8 && ctx != commit {
+                            assoc::learn_and_maybe_save(&ctx, commit);
+                        }
+                    }
+                }
+            }
+        }
+        self.second_last_commit = fresh_prev.map(|(p, _)| p.clone());
+        self.assoc_followers = if show_assoc {
+            assoc::followers(commit)
+        } else {
+            Vec::new()
+        };
+        self.predict_followers.clear();
+        if show_predict {
+            if let Some(second) = self.second_last_commit.as_ref() {
+                let ctx = format!("{second} {commit}");
+                if ctx.chars().count() <= 8 {
+                    for w in assoc::followers(&ctx) {
+                        if w != commit
+                            && !self.assoc_followers.contains(&w)
+                            && !self.predict_followers.contains(&w)
+                        {
+                            self.predict_followers.push(w);
+                        }
+                    }
+                }
+            }
+        }
+        self.last_commit = Some((commit.to_string(), std::time::Instant::now()));
+    }
+
+    /// 上屏后：学习并把联想/预测候选摆进叠加区（DLL 直接显示）。
     fn learn_and_set_assoc(&mut self, commit: &str, cfg: &xunyin_rime::XunyinConfig) {
         if commit.is_empty() {
             return;
         }
-        if cfg.input.enable_assoc {
-            if let Some((p, t)) = self.last_commit.take() {
-                if t.elapsed() < std::time::Duration::from_secs(5) {
-                    assoc::learn_and_maybe_save(&p, commit);
-                }
-            }
-            self.assoc_followers = assoc::followers(commit);
-        } else {
-            self.assoc_followers.clear();
+        self.record_commit(commit, cfg);
+        self.overlay.clear();
+        self.overlay_comments.clear();
+        for w in self.assoc_followers.clone() {
+            self.overlay.push(w);
+            self.overlay_comments.push("联想".into());
         }
-        self.last_commit = Some((commit.to_string(), std::time::Instant::now()));
-        if cfg.input.enable_assoc {
-            self.overlay = self.assoc_followers.clone();
-            self.overlay_comments = vec!["联想".to_string(); self.overlay.len()];
-        } else {
+        for w in self.predict_followers.clone() {
+            self.overlay.push(w);
+            self.overlay_comments.push("长句预测".into());
+        }
+        if self.overlay.is_empty() {
             self.cancel_overlay();
         }
         self.cand_map.clear();
@@ -800,21 +861,12 @@ impl Logic {
     ) {
         // 联想：学习「上一词 → 本词」，并取出本词之后的联想候选
         if !commit.is_empty() {
-            if cfg.input.enable_assoc {
-                if let Some((p, t)) = self.last_commit.take() {
-                    if t.elapsed() < std::time::Duration::from_secs(5) {
-                        assoc::learn_and_maybe_save(&p, &commit);
-                    }
-                }
-                self.assoc_followers = assoc::followers(&commit);
-            } else {
-                self.assoc_followers.clear();
-            }
-            self.last_commit = Some((commit.clone(), std::time::Instant::now()));
+            self.record_commit(&commit, cfg);
         }
         // 空格选词后不再弹联想：用户按空格就是要立刻上屏，不该再被候选窗挡一下
         if !show_assoc {
             self.assoc_followers.clear();
+            self.predict_followers.clear();
         }
         // 组合串（按设置插音节分隔符）
         let sep = cfg.input.separator();
@@ -850,9 +902,62 @@ impl Logic {
                 }
             }
         }
+        // 热词 / 场景词库：与编码前缀匹配，放在短语和快捷输入之后、Rime 候选之前
+        if overlay.is_empty() && cfg.input.enable_hotwords {
+            if let Some(snap) = snapshot.as_ref() {
+                let code: String = snap
+                    .preedit
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                for (text, comment) in hotwords::matching(
+                    &code,
+                    &cfg.input.scene,
+                    true,
+                    4,
+                ) {
+                    if text != code && !overlay.contains(&text) {
+                        overlay.push(text);
+                        overlay_comments.push(comment);
+                    }
+                }
+            }
+        }
+        // 长句纠错：仅当原输入仍在组合中时，用独立临时会话查询受控纠错变体
+        if cfg.input.enable_correction && overlay.is_empty() {
+            if let Some(snap) = snapshot.as_ref() {
+                let code: String = snap
+                    .preedit
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                // 最多查 3 个受控变体（重复折叠 / 末尾误序 / 两者叠加），
+                // 每个变体只取前 2 个候选，避免纠错结果淹没正常候选。
+                for variant in assist::correction_variants(&code).into_iter().take(3) {
+                    let seen: Vec<String> = snap.candidates.iter().map(|c| c.text.clone()).collect();
+                    if let Some(e) = self.engine() {
+                        for c in e.query_candidates_for(&variant, 2) {
+                            if !c.text.is_empty()
+                                && !seen.contains(&c.text)
+                                && !overlay.contains(&c.text)
+                            {
+                                overlay.push(c.text);
+                                overlay_comments.push("纠错".into());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if overlay.is_empty() && cfg.input.enable_assoc && preedit.is_empty() {
             for w in self.assoc_followers.clone() {
                 overlay_comments.push("联想".into());
+                overlay.push(w);
+            }
+        }
+        if overlay.is_empty() && cfg.input.enable_sentence_predict && preedit.is_empty() {
+            for w in self.predict_followers.clone() {
+                overlay_comments.push("长句预测".into());
                 overlay.push(w);
             }
         }
@@ -1392,5 +1497,60 @@ fn retain_readable(texts: &mut Vec<String>, comments: &mut Vec<String>, family: 
                 comments.remove(i);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// 隐私模式必须同时挡住单词联想和两词上下文预测的写入；
+    /// 关闭隐私模式后同样的行为立即恢复。
+    #[test]
+    fn private_mode_blocks_assoc_and_prediction_learning() {
+        let mut l = Logic::new();
+        let mut cfg = xunyin_rime::XunyinConfig::default();
+        cfg.input.enable_assoc = true;
+        cfg.input.enable_sentence_predict = true;
+        cfg.input.private_mode = true;
+
+        let prev = "测qz";
+        let second = "甲测";
+        let commit = "乙测";
+        let private_ctx = format!("{second} {prev}");
+        // 隐私模式下：已有表只读，不新学单词关系或上下文关系
+        l.second_last_commit = Some(second.to_string());
+        l.last_commit = Some((prev.to_string(), Instant::now()));
+        l.record_commit(commit, &cfg);
+        assert!(!assoc::followers(prev).iter().any(|w| w == commit));
+        assert!(!assoc::followers(&private_ctx).iter().any(|w| w == commit));
+
+        // 关闭隐私模式：同一序列会写入两层关系
+        cfg.input.private_mode = false;
+        l.second_last_commit = Some(second.to_string());
+        l.last_commit = Some((prev.to_string(), Instant::now()));
+        l.record_commit(commit, &cfg);
+        assert!(assoc::followers(prev).iter().any(|w| w == commit));
+        assert!(assoc::followers(&private_ctx).iter().any(|w| w == commit));
+    }
+
+    /// 只开启「长句预测」、关闭「词语联想」时，不应写入单词联想记录。
+    #[test]
+    fn prediction_only_does_not_write_single_word_assoc() {
+        let mut l = Logic::new();
+        let mut cfg = xunyin_rime::XunyinConfig::default();
+        cfg.input.enable_assoc = false;
+        cfg.input.enable_sentence_predict = true;
+        cfg.input.private_mode = false;
+        let prev = "丙qz";
+        let second = "丁测";
+        let commit = "戊测";
+        l.second_last_commit = Some(second.to_string());
+        l.last_commit = Some((prev.to_string(), Instant::now()));
+        l.record_commit(commit, &cfg);
+        assert!(!assoc::followers(prev).iter().any(|w| w == commit));
+        let ctx = format!("{second} {prev}");
+        assert!(assoc::followers(&ctx).iter().any(|w| w == commit));
     }
 }

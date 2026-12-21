@@ -356,7 +356,7 @@ impl CandidateWindow {
         let dpi = unsafe {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_ok() {
-                dpi_for_point(pt.x, pt.y)
+                crate::monitor::dpi_for_point(pt.x, pt.y)
             } else {
                 96
             }
@@ -394,7 +394,7 @@ impl CandidateWindow {
     fn ensure_font_for(&mut self, origin: (i32, i32)) {
         let cfg_now = cfg();
         let a = &cfg_now.appearance;
-        let dpi = dpi_for_point(origin.0, origin.1);
+        let dpi = crate::monitor::dpi_for_point(origin.0, origin.1);
         let sc = |v: u32| (v.max(1) as i32 * dpi / 96).max(1);
         self.pad_x = sc(a.cand_pad_x);
         self.pad_y = sc(a.cand_pad_y);
@@ -1159,25 +1159,6 @@ fn create_hwnd() -> HWND {
     }
 }
 
-/// 取某点所在显示器的 DPI（多显示器不同缩放下各自适配）。
-fn dpi_for_point(x: i32, y: i32) -> i32 {
-    unsafe {
-        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFOEXW::default();
-        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        if !GetMonitorInfoW(mon, &mut mi.monitorInfo).as_bool() {
-            return 96;
-        }
-        let dc = CreateDCW(PCWSTR(mi.szDevice.as_ptr()), PCWSTR(mi.szDevice.as_ptr()), None, None);
-        if dc.0.is_null() {
-            return 96;
-        }
-        let dpi = GetDeviceCaps(Some(dc), LOGPIXELSY).max(96);
-        DeleteDC(dc);
-        dpi
-    }
-}
-
 /// 创建界面字体并按给定显示器 DPI 缩放行高。
 fn create_font(font_pt: u32, dpi: i32, family: &str) -> (HFONT, i32) {
     unsafe {
@@ -1270,6 +1251,21 @@ extern "system" fn wnd_proc(
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                // 显示器缩放/工作区变化：可见时立即按锚点所在屏重算字体与位置。
+                if msg == WM_SETTINGCHANGE
+                    && wparam.0 != windows::Win32::UI::WindowsAndMessaging::SPI_SETWORKAREA
+                        .0 as usize
+                {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                if this.shown.get() {
+                    let o = this.origin.get();
+                    this.ensure_font_for(o);
+                    this.position_and_show();
+                }
+                LRESULT(0)
+            }
             WM_TIMER => {
                 if wparam.0 as usize == CARET_TIMER_ID {
                     this.on_timer();

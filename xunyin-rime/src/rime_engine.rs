@@ -683,6 +683,68 @@ impl RimeEngine {
         String::new()
     }
 
+    /// 在不打扰当前会话的前提下查询另一串输入的前几个候选（用于长句纠错）。
+    ///
+    /// 使用独立临时会话，不改变主会话的组合串、高亮项和翻页状态；失败时返回空。
+    pub fn query_candidates_for(&self, input: &str, limit: usize) -> Vec<Candidate> {
+        let api = unsafe { &*self.api };
+        let (Some(create), Some(destroy), Some(set_input), Some(get), Some(free)) = (
+            api.create_session,
+            api.destroy_session,
+            api.set_input,
+            api.get_context,
+            api.free_context,
+        ) else {
+            return Vec::new();
+        };
+        let id = unsafe { create() };
+        if id == 0 {
+            return Vec::new();
+        }
+        let cs = to_cstring(input);
+        let ok = unsafe { set_input(id, cs.as_ptr()) } != 0;
+        let mut out = Vec::new();
+        if ok {
+            let mut ctx = RimeContext {
+                data_size: context_data_size(),
+                composition: RimeComposition {
+                    length: 0,
+                    cursor_pos: 0,
+                    sel_start: 0,
+                    sel_end: 0,
+                    preedit: std::ptr::null(),
+                },
+                menu: RimeMenu {
+                    page_size: 0,
+                    page_no: 0,
+                    is_last_page: 0,
+                    highlighted_candidate_index: 0,
+                    num_candidates: 0,
+                    candidates: std::ptr::null_mut(),
+                    select_keys: std::ptr::null_mut(),
+                },
+                commit_text_preview: std::ptr::null_mut(),
+                select_labels: std::ptr::null_mut(),
+                _reserved: [0; 40],
+            };
+            if unsafe { get(id, &mut ctx) } != 0 {
+                let num = ctx.menu.num_candidates.max(0) as usize;
+                if !ctx.menu.candidates.is_null() {
+                    for i in 0..num.min(limit.max(1)) {
+                        let cand = unsafe { &*ctx.menu.candidates.add(i) };
+                        out.push(Candidate {
+                            text: unsafe { cstr_to_string_owned(cand.text) },
+                            comment: unsafe { cstr_to_string_owned(cand.comment) },
+                        });
+                    }
+                }
+            }
+            unsafe { free(&mut ctx) };
+        }
+        unsafe { destroy(id) };
+        out
+    }
+
     /// 设置原始输入串中的光标位置（方向键逐字移动用；librime 按原始输入字节计）。
     pub fn set_caret_pos(&mut self, pos: usize) {
         let Some(id) = self.session else {
@@ -1578,6 +1640,58 @@ mod tests {
             ids,
             vec!["xunyin_rich".to_string(), "xunyin_flypy".to_string()],
             "方案列表应包含「迅音拼音（增强词库）」与「小鹤双拼」两个方案"
+        );
+
+        engine.finalize();
+    }
+
+    /// 设置中心写入的模糊音补丁（`speller/algebra/+` 追加 derive）要真正生效：
+    /// 打开 zh/z 后输入 zong 应能打出“中”（来自 zhong）。
+    #[test]
+    fn test_fuzzy_patch_applies_algebra() {
+        let _slot = engine_slot();
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let shared = manifest
+            .join("..")
+            .join("xunyin-ime")
+            .join("rime")
+            .join("data");
+        let user = test_user_dir("xunyin-ime-test-user-fuzzy");
+        let _ = std::fs::remove_dir_all(&user);
+        std::fs::create_dir_all(&user).ok();
+        std::fs::write(
+            user.join("xunyin_rich.custom.yaml"),
+            "patch:\n  speller/algebra/+:\n    - derive/^zh/z/\n",
+        )
+        .expect("write custom patch");
+
+        let mut engine = RimeEngine::init(
+            &shared.to_string_lossy(),
+            &user.to_string_lossy(),
+            "xunyin-ime-test",
+        )
+        .expect("engine init failed");
+        let _ = engine.deploy();
+        for _ in 0..600 {
+            if !engine.is_maintenance_mode() && user.join("build").join("default.yaml").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        assert!(!engine.is_maintenance_mode(), "deploy did not finish");
+
+        engine.select_schema("xunyin_rich");
+        let id = engine.ensure_session();
+        assert!(id != 0, "session creation failed");
+        for ch in "zong".chars() {
+            assert!(engine.process_key(ch as i32, 0), "key {ch} not consumed");
+        }
+        let ctx = engine.get_context().expect("no context for zong");
+        let texts: Vec<String> = ctx.candidates.iter().map(|c| c.text.clone()).collect();
+        eprintln!("fuzzy zong candidates={texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "中"),
+            "zh/z 模糊音未生效，候选里没有「中」: {texts:?}"
         );
 
         engine.finalize();

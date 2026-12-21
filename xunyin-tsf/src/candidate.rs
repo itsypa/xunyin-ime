@@ -259,6 +259,9 @@ mod tests {
     /// 候选 UI 对象的多接口 vtable：系统渲染候选窗前会 QI 这些接口。
     #[test]
     fn candidate_ui_interfaces_qi() {
+        let _serial = crate::lifetime::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let obj: ComObject<CandidateListUI> = ComObject::new(CandidateListUI::new());
         let ui: ITfUIElement = obj.cast().unwrap();
         let cand_ui: ITfCandidateListUIElement = obj.cast().unwrap();

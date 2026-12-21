@@ -31,6 +31,11 @@ static SERVER_LOCKS: AtomicIsize = AtomicIsize::new(0);
 /// 其代码全在本模块里，因此模块从此不能再卸载。
 static RUNTIME_PINNED: AtomicBool = AtomicBool::new(false);
 
+/// 测试进程内制造 COM 对象的用例共用这把锁：计数器是进程级静态量，
+/// 并发跑测试会让「创建 N 个后正好多 N」的断言被别的用例打断。
+#[cfg(test)]
+pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 每个 `#[implement]` 的 COM 对象都要持有一个：构造时 +1，Drop 时 -1。
 /// 这些对象可能被宿主/MSCTF 长期持有，模块不能在其存活期间被卸载。
 pub(crate) struct ComLifetime;
@@ -92,6 +97,7 @@ mod tests {
     /// 计数可加可减、不会负溢出；`lock_server(false)` 多调几次也无害。
     #[test]
     fn counters_are_monotonic_and_guarded() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (live0, locks0, pinned0) = snapshot();
         {
             let a = ComLifetime::new();

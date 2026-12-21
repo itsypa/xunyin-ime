@@ -411,6 +411,20 @@ enum Id {
     SwitchEmoji,
     SwitchEnglish,
     SwitchPhrase,
+    SwitchPredict,
+    SwitchCorrection,
+    SwitchHotwords,
+    SwitchCloud,
+    SwitchCloudHotwords,
+    SwitchSync,
+    Fuzzy(usize),
+    CloudUrl,
+    CloudPull,
+    SyncDir,
+    SyncPass,
+    SyncPush,
+    SyncPull,
+    SceneCombo,
     ComboItem(usize),
     /// 右侧滚动条的拖动命中区（内容超出窗口时才登记）
     ScrollBar,
@@ -432,6 +446,9 @@ enum Focus {
     PhraseCode,
     PhraseText,
     PhraseWeight,
+    CloudUrl,
+    SyncDir,
+    SyncPass,
 }
 
 // ---------------- 应用状态 ----------------
@@ -440,9 +457,10 @@ enum Focus {
 ///
 /// 侧栏按"输入 / 外观 / 词库 / 效率 / 系统"五组组织，每组只放同一主题的页；
 /// 每页再只放同一类设置，长页面拆开，避免一页塞进十来张卡片。
-/// 侧栏在窗口较矮时可滚动，保证 15 页在小窗口里也能全部到达。
+/// 侧栏在窗口较矮时可滚动，保证 16 页在小窗口里也能全部到达。
 ///
-/// 口音（模糊音）整页已移除：输入法只认普通话标准读音，不做方言/口音放宽。
+/// 口音（模糊音）按需开启：每个规则向当前方案的 speller/algebra 追加一条 derive，
+/// 默认关闭，不改变标准读音候选。
 struct PageDef {
     icon: &'static str,
     title: &'static str,
@@ -455,10 +473,10 @@ struct PageDef {
 /// E765 键盘、E8D4 键帽、E790 调色板、E7F4 显示器、
 /// E8C4 状态条、E8F1 书架、E8A5 文档、E946 圆圈 i、E713 齿轮、E896 下载、
 /// E9D9 统计图、E74E 保存、E7C3 页面、E8B7 文档、E70F 画笔。
-const PAGES: [PageDef; 15] = [
+const PAGES: [PageDef; 16] = [
     PageDef { icon: "\u{E765}", title: "常规输入", subtitle: "输入方案、每页候选数与中英输入模式", group: "输入" },
     PageDef { icon: "\u{E8B7}", title: "候选与学习", subtitle: "候选来源、词语联想、自学习与快捷输入", group: "输入" },
-    PageDef { icon: "\u{E8D4}", title: "按键与标点", subtitle: "回车、切换键、拼音分隔符与自定义标点", group: "输入" },
+    PageDef { icon: "\u{E8D4}", title: "按键与标点", subtitle: "回车、切换键、拼音分隔符、自定义标点与模糊音", group: "输入" },
     PageDef { icon: "\u{E790}", title: "主题与配色", subtitle: "候选窗预览、主题预设与逐项配色", group: "外观" },
     PageDef { icon: "\u{E7F4}", title: "候选窗", subtitle: "排列、字体、字号、圆角与内边距", group: "外观" },
     PageDef { icon: "\u{E8C4}", title: "状态栏", subtitle: "右下角状态栏的显示与边距", group: "外观" },
@@ -471,8 +489,9 @@ const PAGES: [PageDef; 15] = [
     PageDef { icon: "\u{E9D9}", title: "输入统计", subtitle: "上屏字数、输入速度与使用天数", group: "效率" },
     PageDef { icon: "\u{E713}", title: "维护与备份", subtitle: "目录、恢复默认、诊断包与配置备份", group: "系统" },
     PageDef { icon: "\u{E896}", title: "更新与关于", subtitle: "检查新版本、下载安装与引擎版本", group: "系统" },
+    PageDef { icon: "\u{E72E}", title: "同步与隐私", subtitle: "云端热词、加密同步与云端能力开关", group: "系统" },
 ];
-const PAGES_EMOJI: [&str; 15] = ["⌨", "📋", "⌨", "🎨", "▣", "▤", "✎", "📚", "💾", "📥", "📝", "⌨", "📊", "🛠", "ℹ"];
+const PAGES_EMOJI: [&str; 16] = ["⌨", "📋", "⌨", "🎨", "▣", "▤", "✎", "📚", "💾", "📥", "📝", "⌨", "📊", "🛠", "ℹ", "🔒"];
 
 // 页面在 PAGES / paint 分派 / 计时器刷新中的下标必须对应同一份定义。
 const PAGE_INPUT: usize = 0;
@@ -490,6 +509,7 @@ const PAGE_SHORTCUTS: usize = 11;
 const PAGE_STATS: usize = 12;
 const PAGE_MAINTENANCE: usize = 13;
 const PAGE_UPDATE_ABOUT: usize = 14;
+const PAGE_PRIVACY: usize = 15;
 
 struct App {
     hwnd: HWND,
@@ -534,6 +554,12 @@ struct App {
     phrase_code: String,
     phrase_text: String,
     phrase_weight: String,
+    /// 云端热词地址（编辑中；点“拉取热词”时写回配置）
+    cloud_url: String,
+    /// 同步目录（编辑中；空则用默认用户数据目录下的 sync）
+    sync_dir: String,
+    /// 同步口令（不写盘、不上传，操作结束后清空）
+    sync_pass: String,
     /// 当前选中的短语（在 phrase_rows 里的下标）
     phrase_sel: Option<usize>,
     combo_open: Option<Id>,
@@ -575,6 +601,11 @@ struct App {
     dump_dir: Option<String>,
     /// 文本光标闪烁相位
     caret_on: bool,
+    /// 外部配置/皮肤变化指纹：reload.request 内容、config.json 修改时间、
+    /// skins 目录（条目数 + 最新修改时间）。设置中心开着时自动跟随外部改动。
+    watch_stamp: (Option<String>, Option<u128>, Option<(u64, u128)>, u64),
+    /// 已有未保存修改时，外部更新只提示一次，避免每次轮询都弹提示
+    hot_reload_pending: bool,
 }
 
 fn main_of(hwnd: HWND) -> Option<&'static mut App> {
@@ -829,6 +860,8 @@ impl App {
         let dict_state = core.dict_update_state();
         let dark = system_prefers_dark();
         let theme = theme_from(&cfg, dark);
+        let cloud_url = cfg.cloud.hotwords_url.clone();
+        let sync_dir = cfg.sync.dir.clone();
         let mut app = Box::new(App {
             hwnd,
             core,
@@ -855,6 +888,9 @@ impl App {
             phrase_code: String::new(),
             phrase_text: String::new(),
             phrase_weight: String::new(),
+            cloud_url,
+            sync_dir,
+            sync_pass: String::new(),
             phrase_sel: None,
             skins,
             cells,
@@ -893,6 +929,8 @@ impl App {
             mem_h: 0,
             dump_dir: std::env::var("XUNYIN_UI_DUMP").ok(),
             caret_on: true,
+            watch_stamp: (None, None, None, 0),
+            hot_reload_pending: false,
         });
         unsafe {
             app.dpi = GetDpiForWindow(hwnd).max(96);
@@ -913,6 +951,7 @@ impl App {
                 app.page = n.min(PAGES.len() - 1);
             }
         }
+        app.watch_stamp = app.watch_fingerprint();
         app
     }
 
@@ -1400,6 +1439,29 @@ impl App {
         self.push_hit(id, r);
     }
 
+    fn fuzzy_chip(&mut self, dc: HDC, id: Id, r: RECT, label: &str, desc: &str, on: bool) {
+        let t = self.theme.clone();
+        unsafe {
+            if let Some(g) = Gfx::new(dc) {
+                g.fill_round(
+                    r,
+                    R_CTRL,
+                    if on {
+                        mix_argb(t.card, t.accent, 0.14)
+                    } else {
+                        t.field
+                    },
+                );
+                g.stroke_round(r, R_CTRL, if on { t.accent } else { t.field_border }, 1.0);
+            }
+            let lr = RECT { left: r.left + self.s(10), top: r.top + self.s(3), right: r.right - self.s(6), bottom: r.top + self.s(24) };
+            let dr = RECT { left: r.left + self.s(10), top: r.top + self.s(22), right: r.right - self.s(6), bottom: r.bottom - self.s(2) };
+            text(dc, lr, label, self.font, if on { t.accent } else { t.text }, DT_LEFT, true);
+            text(dc, dr, desc, self.font_small, t.text3, DT_LEFT, true);
+        }
+        self.push_hit(id, r);
+    }
+
     fn text_field(&mut self, dc: HDC, id: Id, r: RECT, value: &str, placeholder: &str) {
         let t = self.theme.clone();
         let focused = matches!(
@@ -1410,6 +1472,9 @@ impl App {
                 | (Id::PhraseCode, Focus::PhraseCode)
                 | (Id::PhraseText, Focus::PhraseText)
                 | (Id::PhraseWeight, Focus::PhraseWeight)
+                | (Id::CloudUrl, Focus::CloudUrl)
+                | (Id::SyncDir, Focus::SyncDir)
+                | (Id::SyncPass, Focus::SyncPass)
         );
         unsafe {
             if let Some(g) = Gfx::new(dc) {
@@ -1683,6 +1748,8 @@ unsafe fn font_face_name(font: &HFONT) -> String {
         match self.core.save_config(&cfg, &old) {
             Ok(needs_redeploy) => {
                 self.saved = cfg;
+                self.watch_stamp = self.watch_fingerprint();
+                self.hot_reload_pending = false;
                 if needs_redeploy {
                     self.core.redeploy();
                     self.toast("已保存，正在重建词库索引…");
@@ -1695,6 +1762,91 @@ unsafe fn font_face_name(font: &HFONT) -> String {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+    }
+
+    /// 记录当前磁盘状态，用来发现设置中心之外发生的配置/皮肤/重载变化。
+    fn watch_fingerprint(
+        &self,
+    ) -> (Option<String>, Option<u128>, Option<(u64, u128)>, u64) {
+        use std::time::UNIX_EPOCH;
+        let reload = xunyin_rime::reload::read();
+        let config_mtime = std::fs::metadata(self.core.user_data_dir.join("config.json"))
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+        let mut count = 0u64;
+        let mut newest = 0u128;
+        if let Ok(rd) = std::fs::read_dir(self.core.user_data_dir.join("skins")) {
+            for e in rd.flatten() {
+                count += 1;
+                if let Ok(md) = e.metadata() {
+                    if let Ok(mt) = md.modified() {
+                        if let Ok(d) = mt.duration_since(UNIX_EPOCH) {
+                            newest = newest.max(d.as_nanos());
+                        }
+                    }
+                }
+            }
+        }
+        let skins = (count > 0).then_some((count, newest));
+        // 自定义短语 / 热词 / 联想词文件：加密同步或外部编辑后（即使 config.json
+        // 没变）也要让已打开的设置页面立即看到新数据。这里只取大小+mtime 的轻量指纹。
+        let mut data_stamp: u64 = 0xcbf29ce484222325;
+        for name in ["custom_phrase.txt", "hotwords.txt", "assoc.txt"] {
+            if let Ok(md) = std::fs::metadata(self.core.user_data_dir.join(name)) {
+                let mut mix = md.len();
+                if let Ok(mt) = md.modified() {
+                    if let Ok(d) = mt.duration_since(UNIX_EPOCH) {
+                        mix ^= d.as_nanos() as u64;
+                    }
+                }
+                data_stamp ^= mix;
+                data_stamp = data_stamp.wrapping_mul(0x100000001b3);
+            }
+        }
+        (reload, config_mtime, skins, data_stamp)
+    }
+
+    /// 采用磁盘上的最新配置（调用方保证当前没有未保存草稿）。
+    fn adopt_config(&mut self, fresh: XunyinConfig) {
+        self.cfg = fresh.clone();
+        self.saved = fresh;
+        self.cloud_url = self.cfg.cloud.hotwords_url.clone();
+        self.sync_dir = self.cfg.sync.dir.clone();
+        self.theme = theme_from(&self.cfg, self.theme.dark);
+        set_dark_title_bar(self.hwnd, self.theme.dark);
+    }
+
+    /// 设置中心打开期间的热更新：外部改配置、改皮肤或写重载标记后自动跟随。
+    fn poll_watch(&mut self, hwnd: HWND) {
+        let fp = self.watch_fingerprint();
+        if fp == self.watch_stamp {
+            return;
+        }
+        let data_changed = fp.3 != self.watch_stamp.3;
+        self.watch_stamp = fp;
+        // 皮肤资源独立于配置，即使有配置草稿也可以安全刷新缩略图
+        self.skins = self.core.skin_assets();
+        if data_changed {
+            // 短语页的输入框是独立状态，重读行列表不会打断正在输入的内容
+            self.phrase_rows = xunyin_rime::phrases::read_rows();
+        }
+        let fresh = self.core.load_config();
+        let changed = fresh != self.cfg;
+        if changed {
+            if self.cfg == self.saved {
+                self.adopt_config(fresh);
+                self.hot_reload_pending = false;
+                self.toast("已同步外部配置变更");
+            } else if !self.hot_reload_pending {
+                self.hot_reload_pending = true;
+                self.toast("检测到外部配置更新；当前有未保存修改，暂不覆盖界面");
+            }
+        } else if data_changed {
+            self.toast("已同步外部词库变更");
+        }
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
     }
 }
 
@@ -1754,6 +1906,9 @@ fn toggle_text(app: &App) -> String {
 fn sep_text(app: &App) -> String {
     let v = app.cfg.input.pinyin_separator.as_str();
     find_label(&SEP_ITEMS, v)
+}
+fn scene_text(app: &App) -> String {
+    find_label(&xunyin_rime::config::SCENE_OPTIONS, &app.cfg.input.scene)
 }
 
 /// 颜色项（与 COLOR_LABELS 同序）。
@@ -2250,6 +2405,9 @@ impl App {
                 | Id::PhraseCode
                 | Id::PhraseText
                 | Id::PhraseWeight
+                | Id::CloudUrl
+                | Id::SyncDir
+                | Id::SyncPass
         ) {
             self.clear_focus();
         }
@@ -2263,6 +2421,7 @@ impl App {
                 | Id::SepCombo
                 | Id::DeleteKeyCombo
                 | Id::FontCombo
+                | Id::SceneCombo
         ) || matches!(id, Id::ComboItem(i) if i < 100);
         if self.combo_open.is_some() && !keep_popup {
             self.combo_open = None;
@@ -2281,7 +2440,8 @@ impl App {
             | Id::ToggleCombo
             | Id::SepCombo
             | Id::DeleteKeyCombo
-            | Id::FontCombo => {
+            | Id::FontCombo
+            | Id::SceneCombo => {
                 self.combo_open = if self.combo_open == Some(id) { None } else { Some(id) };
             }
             // 分段控件：每段登记成 ComboItem(1xx/2xx/3xx/4xx/5xx)（见 `segmented`）。
@@ -2351,6 +2511,12 @@ impl App {
                             self.mark_dirty();
                         }
                     }
+                    Some(Id::SceneCombo) => {
+                        if let Some((k, _)) = xunyin_rime::config::SCENE_OPTIONS.get(i) {
+                            self.cfg.input.scene = (*k).into();
+                            self.mark_dirty();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2404,6 +2570,40 @@ impl App {
                 self.cfg.input.enable_custom_phrase = !self.cfg.input.enable_custom_phrase;
                 self.mark_dirty();
             }
+            Id::SwitchPredict => {
+                self.cfg.input.enable_sentence_predict = !self.cfg.input.enable_sentence_predict;
+                self.mark_dirty();
+            }
+            Id::SwitchCorrection => {
+                self.cfg.input.enable_correction = !self.cfg.input.enable_correction;
+                self.mark_dirty();
+            }
+            Id::SwitchHotwords => {
+                self.cfg.input.enable_hotwords = !self.cfg.input.enable_hotwords;
+                self.mark_dirty();
+            }
+            Id::SwitchCloud => {
+                self.cfg.cloud.enabled = !self.cfg.cloud.enabled;
+                self.mark_dirty();
+            }
+            Id::SwitchCloudHotwords => {
+                self.cfg.cloud.pull_hotwords = !self.cfg.cloud.pull_hotwords;
+                self.mark_dirty();
+            }
+            Id::SwitchSync => {
+                self.cfg.sync.enabled = !self.cfg.sync.enabled;
+                self.mark_dirty();
+            }
+            Id::Fuzzy(i) => {
+                if let Some((code, _, _)) = xunyin_rime::config::FUZZY_OPTIONS.get(i) {
+                    if let Some(pos) = self.cfg.input.fuzzy.iter().position(|f| f == code) {
+                        self.cfg.input.fuzzy.remove(pos);
+                    } else {
+                        self.cfg.input.fuzzy.push((*code).into());
+                    }
+                    self.mark_dirty();
+                }
+            }
             Id::PunctKey => self.focus_text(Focus::PunctKey),
             Id::PunctOut => self.focus_text(Focus::PunctOut),
             Id::PunctRow(i) => self.punct_sel = Some(i),
@@ -2411,6 +2611,45 @@ impl App {
             Id::PhraseCode => self.focus_text(Focus::PhraseCode),
             Id::PhraseText => self.focus_text(Focus::PhraseText),
             Id::PhraseWeight => self.focus_text(Focus::PhraseWeight),
+            Id::CloudUrl => self.focus_text(Focus::CloudUrl),
+            Id::SyncDir => self.focus_text(Focus::SyncDir),
+            Id::SyncPass => self.focus_text(Focus::SyncPass),
+            Id::CloudPull => {
+                self.cfg.cloud.hotwords_url = self.cloud_url.trim().to_string();
+                self.save_now();
+                match xunyin_rime::cloud::pull_hotwords() {
+                    Ok(msg) => self.toast(&msg),
+                    Err(e) => self.toast(&format!("拉取热词失败：{e}")),
+                }
+            }
+            Id::SyncPush => {
+                self.cfg.sync.dir = self.sync_dir.trim().to_string();
+                self.save_now();
+                let pass = self.sync_pass.clone();
+                match xunyin_rime::sync::push(&pass) {
+                    Ok(msg) => {
+                        self.sync_pass.clear();
+                        self.toast(&msg);
+                    }
+                    Err(e) => self.toast(&format!("上传同步失败：{e}")),
+                }
+            }
+            Id::SyncPull => {
+                self.cfg.sync.dir = self.sync_dir.trim().to_string();
+                self.save_now();
+                let pass = self.sync_pass.clone();
+                match xunyin_rime::sync::pull(&pass) {
+                    Ok(msg) => {
+                        self.sync_pass.clear();
+                        let fresh = self.core.load_config();
+                        self.adopt_config(fresh);
+                        self.watch_stamp = self.watch_fingerprint();
+                        self.hot_reload_pending = false;
+                        self.toast(&msg);
+                    }
+                    Err(e) => self.toast(&format!("拉取同步失败：{e}")),
+                }
+            }
             Id::PhraseRow(vi) => {
                 // vi 是"当前显示表"里的下标，换算回 phrase_rows 的下标
                 if let Some(&ri) = self.phrase_view().get(vi) {
@@ -2509,6 +2748,8 @@ impl App {
                         Ok(cfg) => {
                             self.cfg = cfg;
                             self.saved = self.cfg.clone();
+                            self.cloud_url = self.cfg.cloud.hotwords_url.clone();
+                            self.sync_dir = self.cfg.sync.dir.clone();
                             self.theme = theme_from(&self.cfg, self.theme.dark);
                             self.mark_dirty();
                             self.toast("皮肤已套用");
@@ -2732,6 +2973,14 @@ impl App {
                 let ok = xunyin_rime::reload::mark(xunyin_rime::reload::REQUEST_RELOAD);
                 // 皮肤文件可能在外部改过，顺手刷新缩略图/来源标记
                 self.skins = self.core.skin_assets();
+                // 外部可能同时改过配置；没有未保存草稿时一并刷新
+                if self.cfg == self.saved {
+                    let fresh = self.core.load_config();
+                    if fresh != self.cfg {
+                        self.adopt_config(fresh);
+                    }
+                }
+                self.watch_stamp = self.watch_fingerprint();
                 self.toast(if ok {
                     "已通知输入法重载配置（正在输入的应用会立刻生效）"
                 } else {
@@ -2751,6 +3000,8 @@ impl App {
             Id::ResetAll => {
                 self.cfg = self.core.reset_config();
                 self.saved = self.cfg.clone();
+                self.cloud_url = self.cfg.cloud.hotwords_url.clone();
+                self.sync_dir = self.cfg.sync.dir.clone();
                 self.theme = theme_from(&self.cfg, self.theme.dark);
                 self.toast("已恢复默认设置（正在重建索引）");
             }
@@ -2862,6 +3113,10 @@ fn combo_items(app: &App, id: Id) -> Option<Vec<(String, String)>> {
         Id::SepCombo => SEP_ITEMS.iter().map(|(k, l)| ((*k).to_string(), (*l).to_string())).collect(),
         Id::DeleteKeyCombo => DELETE_ITEMS.iter().map(|(k, l)| ((*k).to_string(), (*l).to_string())).collect(),
         Id::FontCombo => FONT_ITEMS.iter().map(|(k, l)| ((*k).to_string(), (*l).to_string())).collect(),
+        Id::SceneCombo => xunyin_rime::config::SCENE_OPTIONS
+            .iter()
+            .map(|(k, l)| ((*k).to_string(), (*l).to_string()))
+            .collect(),
         _ => return None,
     })
 }
@@ -2991,6 +3246,8 @@ const TIMER_TOAST: usize = 2;
 const TIMER_TASK: usize = 4;
 /// 文本输入光标闪烁
 const TIMER_CARET: usize = 5;
+/// 外部配置/皮肤/重载标记轮询（设置中心热更新）
+const TIMER_WATCH: usize = 6;
 
 fn point(lparam: LPARAM) -> POINT {
     POINT {
@@ -3083,6 +3340,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
                     let _ = PostMessageW(Some(hwnd), MSG_ENGINE_READY, WPARAM(0), LPARAM(0));
                 });
+                let _ = SetTimer(Some(hwnd), TIMER_WATCH, 800, None);
                 LRESULT(0)
             }
             MSG_ENGINE_READY => {
@@ -3250,6 +3508,21 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                             app.caret_on = true;
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
+                        (0x08, Focus::CloudUrl) => {
+                            app.cloud_url.pop();
+                            app.caret_on = true;
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                        (0x08, Focus::SyncDir) => {
+                            app.sync_dir.pop();
+                            app.caret_on = true;
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                        (0x08, Focus::SyncPass) => {
+                            app.sync_pass.pop();
+                            app.caret_on = true;
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
                         (0x1B, _) => {
                             app.combo_open = None;
                             app.clear_focus();
@@ -3271,6 +3544,9 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                                 Focus::PhraseCode => app.phrase_code.push(ch),
                                 Focus::PhraseText => app.phrase_text.push(ch),
                                 Focus::PhraseWeight => app.phrase_weight.push(ch),
+                                Focus::CloudUrl => app.cloud_url.push(ch),
+                                Focus::SyncDir => app.sync_dir.push(ch),
+                                Focus::SyncPass => app.sync_pass.push(ch),
                                 Focus::None => {}
                             }
                             app.caret_on = true;
@@ -3304,6 +3580,10 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                             app.caret_on = !app.caret_on;
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
+                    }
+                } else if wparam.0 == TIMER_WATCH {
+                    if let Some(app) = main_of(hwnd) {
+                        app.poll_watch(hwnd);
                     }
                 }
                 LRESULT(0)
@@ -3683,6 +3963,7 @@ fn paint(app: &mut App) {
             i if i == PAGE_STATS => draw_stats(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_MAINTENANCE => draw_maintenance(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_UPDATE_ABOUT => draw_update_about(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_PRIVACY => draw_privacy(app, mem, cx, cy0 - app.scroll, cw),
             _ => draw_input(app, mem, cx, cy0 - app.scroll, cw),
         };
         // 注意：绘制时已经减去了 scroll，所以这里要先加回来才是真正的内容高度。
@@ -3952,7 +4233,7 @@ fn draw_input_assist(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         app.row_toggle(dc, lx, cy + app.s(ROW_H) * i as i32, inner, label, desc, id, on);
     }
 
-    let assist = app.card_h(4);
+    let assist = app.card_h(6);
     let (x, cy0, col_w) = col.next(assist);
     let cy = app.card(dc, x, cy0, col_w, assist, "学习与快捷", "");
     let inner = col_w - app.s(36);
@@ -3961,6 +4242,8 @@ fn draw_input_assist(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         ("用户词典自学习", "记住新词与词频", Id::SwitchLearn, app.cfg.input.enable_user_dict),
         ("隐私模式", "不记录学习与词频", Id::SwitchPrivate, app.cfg.input.private_mode),
         ("词语联想", "上屏后提示下一个词", Id::SwitchAssoc, app.cfg.input.enable_assoc),
+        ("长句预测", "用前两次上屏预测下一词", Id::SwitchPredict, app.cfg.input.enable_sentence_predict),
+        ("长句纠错", "重复按键 / 英文尾缀受控纠错", Id::SwitchCorrection, app.cfg.input.enable_correction),
         ("快捷输入", "rq / sj / v 算式", Id::SwitchQuick, app.cfg.input.enable_quick_input),
     ]
     .into_iter()
@@ -3968,6 +4251,33 @@ fn draw_input_assist(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     {
         app.row_toggle(dc, lx, cy + app.s(ROW_H) * i as i32, inner, label, desc, id, on);
     }
+
+    // 场景热词：本地热词 + 内置场景词 + 可选云端下发
+    let hot_h = app.card_h(2);
+    let (x, cy0, col_w) = col.next(hot_h);
+    let cy = app.card(dc, x, cy0, col_w, hot_h, "热词与场景", "本地热词表按前缀匹配，场景词按当前场景启用");
+    let inner = col_w - app.s(36);
+    let lx = x + app.s(18);
+    app.row_toggle(
+        dc,
+        lx,
+        cy,
+        inner,
+        "场景热词",
+        "匹配本地热词与内置场景词",
+        Id::SwitchHotwords,
+        app.cfg.input.enable_hotwords,
+    );
+    app.row_combo(
+        dc,
+        lx,
+        cy + app.s(ROW_H),
+        inner,
+        "当前场景",
+        "办公 / 开发 / 聊天 / 游戏",
+        Id::SceneCombo,
+        &scene_text(app),
+    );
 
     col.bottom() + app.s(16)
 }
@@ -4027,6 +4337,29 @@ fn draw_keys(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
             bottom: fy + app.s(34),
         };
         text(dc, hr, "选中列表中的一项后可删除", app.font_small, t.text3, DT_LEFT, true);
+    }
+
+    // 模糊音：追加到当前方案的 speller/algebra（不替换原规则），开启后需要重建索引
+    let fuzzy_opts = xunyin_rime::config::FUZZY_OPTIONS;
+    let fuzzy_rows = (fuzzy_opts.len() as i32 + 2) / 3;
+    let chip_h = app.s(46);
+    let gap = app.s(8);
+    let fuzzy_inner = chip_h * fuzzy_rows + gap * (fuzzy_rows - 1);
+    let fuzzy_h = app.card_h_inner(fuzzy_inner);
+    let (x, cy0, col_w) = col.next(fuzzy_h);
+    let cy = app.card(dc, x, cy0, col_w, fuzzy_h, "模糊音", "相近读音一并匹配；默认关闭，开启后重建索引生效");
+    let inner = col_w - app.s(36);
+    let lx = x + app.s(18);
+    let chip_w = (inner - gap * 2) / 3;
+    for (i, (code, label, rules)) in fuzzy_opts.iter().enumerate() {
+        let col_i = (i % 3) as i32;
+        let row_i = (i / 3) as i32;
+        let left = lx + col_i * (chip_w + gap);
+        let top = cy + row_i * (chip_h + gap);
+        let r = RECT { left, top, right: left + chip_w, bottom: top + chip_h };
+        let on = app.cfg.input.fuzzy.iter().any(|f| f == code);
+        let desc = if rules.len() > 1 { "双向模糊" } else { "单向模糊" };
+        app.fuzzy_chip(dc, Id::Fuzzy(i), r, label, desc, on);
     }
 
     col.bottom() + app.s(16)
@@ -4825,6 +5158,90 @@ fn draw_update_about(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
             text(dc, kr, k, app.font_small, t.text3, DT_LEFT, true);
             text(dc, vr, v, app.font_bold, t.text, DT_LEFT, true);
         }
+    }
+
+    col.bottom() + app.s(16)
+}
+
+/// 同步与隐私：云端热词、端到端加密同步；所有云端能力默认关闭。
+fn draw_privacy(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let t = app.theme.clone();
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
+
+    // 云端热词
+    let cloud_h = app.card_h_inner(app.s(96 + 40 + 8 + 20));
+    let (x, cy0, col_w) = col.next(cloud_h);
+    let cy = app.card(dc, x, cy0, col_w, cloud_h, "云端热词", "仅 HTTPS · 手动触发 · 不上传本地数据");
+    let inner = col_w - app.s(36);
+    let lx = x + app.s(18);
+    app.row_toggle(
+        dc,
+        lx,
+        cy,
+        inner,
+        "启用云端能力",
+        "总开关，默认关闭；关闭时云端按钮不可用",
+        Id::SwitchCloud,
+        app.cfg.cloud.enabled,
+    );
+    app.row_toggle(
+        dc,
+        lx,
+        cy + app.s(ROW_H),
+        inner,
+        "拉取云端热词",
+        "云端下发的词条合并进本地热词表",
+        Id::SwitchCloudHotwords,
+        app.cfg.cloud.pull_hotwords,
+    );
+    let fy = cy + app.s(ROW_H * 2 + 4);
+    let btn_w = app.s(112);
+    let fr = RECT { left: lx, top: fy, right: lx + inner - btn_w - app.s(8), bottom: fy + app.s(32) };
+    let br = RECT { left: lx + inner - btn_w, top: fy, right: lx + inner, bottom: fy + app.s(34) };
+    let url_view = app.cloud_url.clone();
+    app.text_field(dc, Id::CloudUrl, fr, &url_view, "https://…/hotwords.txt 或 .json");
+    app.button(dc, Id::CloudPull, br, "拉取热词", true);
+    unsafe {
+        let hr = RECT { left: lx, top: fy + app.s(36), right: lx + inner, bottom: fy + app.s(56) };
+        text(dc, hr, "支持 TAB 文本与 JSON 数组；只允许 HTTPS，不跟随降级到 HTTP 的重定向", app.font_small, t.text3, DT_LEFT, true);
+    }
+
+    // 端到端加密同步
+    let sync_h = app.card_h_inner(app.s(ROW_H + 8 + 32 + 8 + 32 + 8 + 34 + 8 + 20));
+    let (x, cy0, col_w) = col.next(sync_h);
+    let cy = app.card(dc, x, cy0, col_w, sync_h, "加密同步", "同步配置、自定义短语、热词表与联想词");
+    let inner = col_w - app.s(36);
+    let lx = x + app.s(18);
+    app.row_toggle(
+        dc,
+        lx,
+        cy,
+        inner,
+        "启用加密同步",
+        "通过本地/网盘同步目录交换加密文件，默认关闭",
+        Id::SwitchSync,
+        app.cfg.sync.enabled,
+    );
+    let fy = cy + app.s(ROW_H + 4);
+    let dr = RECT { left: lx, top: fy, right: lx + inner, bottom: fy + app.s(32) };
+    let dir_view = app.sync_dir.clone();
+    app.text_field(dc, Id::SyncDir, dr, &dir_view, "同步目录（留空 = 用户数据目录\\sync）");
+    let fy = fy + app.s(40);
+    let pr = RECT { left: lx, top: fy, right: lx + inner, bottom: fy + app.s(32) };
+    let pass_view = if app.sync_pass.is_empty() {
+        String::new()
+    } else {
+        "•".repeat(app.sync_pass.chars().count())
+    };
+    app.text_field(dc, Id::SyncPass, pr, &pass_view, "同步口令（不保存到磁盘，操作后清空）");
+    let fy = fy + app.s(40);
+    let btns = app.btn_strip(lx, fy, inner, 2, 34, 160);
+    app.button(dc, Id::SyncPush, btns[0], "上传到同步目录", true);
+    app.button(dc, Id::SyncPull, btns[1], "从同步目录拉取", false);
+    unsafe {
+        let hr = RECT { left: lx, top: fy + app.s(38), right: lx + inner, bottom: fy + app.s(58) };
+        text(dc, hr, "AES-256-GCM 端到端加密 · PBKDF2-HMAC-SHA256（口令不离开本机）", app.font_small, t.text3, DT_LEFT, true);
     }
 
     col.bottom() + app.s(16)

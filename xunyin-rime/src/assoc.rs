@@ -173,6 +173,13 @@ pub fn clear() {
     let _ = std::fs::remove_file(path());
 }
 
+/// 重新从磁盘加载（同步导入后调用）。
+pub fn reload() {
+    if let Ok(mut guard) = TABLE.lock() {
+        *guard = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

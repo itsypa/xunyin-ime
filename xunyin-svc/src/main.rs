@@ -16,6 +16,12 @@ use logic::Logic;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, ERROR_PIPE_CONNECTED};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TokenUser, TOKEN_QUERY,
+};
 use windows::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_DUPLEX,
 };
@@ -23,12 +29,13 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// 服务构建标记：**改这里 + 重编服务 exe，运行中的 DLL 就会自动换用新服务**
 /// （DLL 靠 exe 指纹变化触发重启）。协议兼容时"服务比 DLL 新"也能直接用，
 /// 所以改服务代码**不需要重编 DLL、更不需要重开宿主应用**。
 /// 记法：与 xunyin-rime::svc_proto::SVC_TAG 保持同一个值。
-pub const SVC_TAG: &str = "20261207-1";
+pub const SVC_TAG: &str = "20261222-0150";
 /// 协议版本：消息格式不兼容时才改。
 pub const PROTO: u32 = 1;
 
@@ -38,6 +45,46 @@ const PIPE_NAME: &str = r"\\.\pipe\xunyin-ime-svc-v1";
 
 fn pipe_name() -> String {
     std::env::var("XUNYIN_SVC_PIPE").unwrap_or_else(|_| PIPE_NAME.to_string())
+}
+
+/// 命名管道安全描述符：只允许 SYSTEM / Administrators / 当前用户，并显式打
+/// **低完整性标签**。默认安全描述符继承创建者令牌的完整性——若服务恰好被
+/// 提权应用抢先拉起（高完整性），普通权限的输入法进程就连不上这条管道，
+/// 表现为"提权应用里能用服务、其他应用全退回进程内旧逻辑"。打低标签后
+/// 同一用户的中/高完整性客户端都能访问，其他用户仍被 DACL 挡住。
+fn pipe_sddl(user_sid: &str) -> String {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})S:(ML;;NW;;;LW)")
+}
+
+/// 取当前进程令牌里的用户 SID（形如 `S-1-5-21-...`）。
+fn current_user_sid() -> Option<String> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        if len == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            len,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        ok.ok()?;
+        let user = &*(buf.as_ptr() as *const windows::Win32::Security::TOKEN_USER);
+        let mut sid_str = windows_core::PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut sid_str).ok()?;
+        let result = sid_str.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(sid_str.0 as *mut core::ffi::c_void)));
+        result
+    }
 }
 
 const MAX_MSG: usize = 1 << 20; // 单条消息上限 1MB
@@ -80,6 +127,10 @@ const STATS_FLUSH_MS: u64 = 5_000;
 /// 记一次上屏（`chars` = 上屏了几个字）。
 fn note_commit(chars: usize) {
     if chars == 0 {
+        return;
+    }
+    // 隐私模式：不累计也不落盘输入统计（字数/次数/时长/使用天数）。
+    if xunyin_rime::config::load_config().input.private_mode {
         return;
     }
     let mut g = STATS.lock().unwrap_or_else(|e| e.into_inner());
@@ -484,6 +535,36 @@ fn main() {
     }
     let mode = NAMED_PIPE_MODE(PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0);
     let open = FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX.0);
+    // 显式 DACL + 低完整性标签（见 pipe_sddl 注释）。失败时退回默认描述符，
+    // 保证服务至少还能被发起者自己使用。
+    let mut sec_desc = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+    let mut sa = SECURITY_ATTRIBUTES::default();
+    let mut sa_ptr: Option<*const SECURITY_ATTRIBUTES> = None;
+    match current_user_sid() {
+        Some(sid) => {
+            let sddl = pipe_sddl(&sid);
+            let ws = wide(&sddl);
+            if unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    windows_core::PCWSTR(ws.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut sec_desc,
+                    None,
+                )
+            }
+            .is_ok()
+            {
+                sa.nLength = std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32;
+                sa.lpSecurityDescriptor = sec_desc.0;
+                sa.bInheritHandle = false.into();
+                sa_ptr = Some(&sa as *const SECURITY_ATTRIBUTES);
+                log(&format!("管道安全描述符已应用（用户 {sid}，低完整性标签）"));
+            } else {
+                log("管道安全描述符构造失败，回退默认权限");
+            }
+        }
+        None => log("取当前用户 SID 失败，回退默认管道权限"),
+    }
     touch();
     // 空闲退出：没有客户端且长时间没活动就退出，避免常年挂着一个没用的进程
     std::thread::spawn(|| loop {
@@ -506,7 +587,7 @@ fn main() {
                 64 * 1024,
                 64 * 1024,
                 0,
-                None,
+                sa_ptr,
             )
         };
         if h.is_invalid() {
@@ -609,5 +690,30 @@ fn process_identity() -> String {
             && is_ac != 0;
         let _ = CloseHandle(token);
         format!("完整性={level} AppContainer={ac}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipe_sddl_is_user_scoped_and_low_integrity() {
+        let s = pipe_sddl("S-1-5-21-1-2-3-1001");
+        assert!(s.starts_with("D:P"));
+        assert!(s.contains("(A;;GA;;;SY)"));
+        assert!(s.contains("(A;;GA;;;BA)"));
+        assert!(s.contains("(A;;GA;;;S-1-5-21-1-2-3-1001)"));
+        assert!(s.contains("S:(ML;;NW;;;LW)"));
+        // 不能放给 Everyone / Anonymous
+        assert!(!s.contains(";;;WD)"));
+        assert!(!s.contains(";;;AN)"));
+    }
+
+    #[test]
+    fn current_user_sid_is_s_readable() {
+        if let Some(sid) = current_user_sid() {
+            assert!(sid.starts_with("S-1-"), "unexpected SID: {sid}");
+        }
     }
 }

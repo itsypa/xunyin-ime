@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// 输入行为配置。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InputConfig {
     /// 默认输入方案（schema_id）。
@@ -60,10 +60,43 @@ pub struct InputConfig {
     /// 跳过用户词典学习（不记新词、不调整词频），适合临时输入敏感内容；
     /// 已有用户词典仍可正常读取用于候选。默认关闭。
     pub private_mode: bool,
+    /// 可选模糊音（默认全关）：`zh_z`/`ch_c`/`sh_s`/`n_l`/`f_h`/`r_l`/`an_ang`/`en_eng`/`in_ing`。
+    /// 通过生成的方案补丁追加到 `speller/algebra/+`，只在需要时写文件。
+    pub fuzzy: Vec<String>,
+    /// 长句预测：根据最近上屏上下文预测下一段常用短语。
+    pub enable_sentence_predict: bool,
+    /// 长句纠错：对重复字母等常见输入做一次受控纠错查询。
+    pub enable_correction: bool,
+    /// 热词与场景词库。
+    pub enable_hotwords: bool,
+    /// 场景：`general`（默认）/`office`/`dev`/`chat`/`game`。
+    pub scene: String,
 }
 
+/// 模糊音选项：显示名、说明与追加到 Rime `speller/algebra/+` 的规则。
+pub const FUZZY_OPTIONS: [(&str, &str, &[&str]); 9] = [
+    ("zh_z", "zh / z", &["derive/^zh/z/"]),
+    ("ch_c", "ch / c", &["derive/^ch/c/"]),
+    ("sh_s", "sh / s", &["derive/^sh/s/"]),
+    ("n_l", "n / l", &["derive/^n/l/", "derive/^l/n/"]),
+    ("f_h", "f / h", &["derive/^f/h/", "derive/^h/f/"]),
+    ("r_l", "r / l", &["derive/^r/l/"]),
+    ("an_ang", "an / ang", &["derive/an$/ang/", "derive/ang$/an/"]),
+    ("en_eng", "en / eng", &["derive/en$/eng/", "derive/eng$/en/"]),
+    ("in_ing", "in / ing", &["derive/in$/ing/", "derive/ing$/in/"]),
+];
+
+/// 场景词库列表：(id, 显示名)。
+pub const SCENE_OPTIONS: [(&str, &str); 5] = [
+    ("general", "通用"),
+    ("office", "办公"),
+    ("dev", "开发"),
+    ("chat", "聊天"),
+    ("game", "游戏"),
+];
+
 /// 一条自定义标点映射。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PunctPair {
     /// 按键：单个 ASCII 字符（如 "," "." "?" ";" "[" "]" "~" 等）。
     pub key: String,
@@ -94,6 +127,11 @@ impl Default for InputConfig {
             enable_custom_phrase: true,
             per_app_mode: true,
             private_mode: false,
+            fuzzy: Vec::new(),
+            enable_sentence_predict: true,
+            enable_correction: true,
+            enable_hotwords: true,
+            scene: "general".into(),
         }
     }
 }
@@ -124,14 +162,30 @@ impl InputConfig {
         }
     }
 
-    /// 生成 `<schema>.custom.yaml` 的内容（用户词典开关 + 候选来源）。
+    /// 模糊音规则（按勾选项顺序去重展开）。
+    pub fn fuzzy_rules(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for (id, _, rules) in FUZZY_OPTIONS {
+            if self.fuzzy.iter().any(|f| f == id) {
+                for r in rules {
+                    if !out.contains(r) {
+                        out.push(*r);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 生成 `<schema>.custom.yaml` 的内容（用户词典开关 + 候选来源 + 可选模糊音）。
     ///
-    /// **不再写 `speller/algebra`**：口音（模糊音）已经整个功能移除，随包方案里的
-    /// 标准读音就是唯一口径（见 `xunyin_rich.schema.yaml` 的 `speller/algebra`）。
+    /// 模糊音用 `speller/algebra/+` 追加，绝不用 `speller/algebra:` 整体替换，
+    /// 否则会丢掉方案自带的全部缩写/容错规则。
     pub fn schema_patch_yaml(&self) -> Option<String> {
         let sources_default =
             self.enable_emoji && self.enable_english && self.enable_custom_phrase;
-        if self.enable_user_dict && sources_default {
+        let fuzzy_rules = self.fuzzy_rules();
+        if self.enable_user_dict && sources_default && fuzzy_rules.is_empty() {
             return None; // 无需补丁
         }
         let mut s = String::from("# 由迅音输入法设置中心生成；手工修改会在下次保存设置时被覆盖。\npatch:\n");
@@ -156,12 +210,20 @@ impl InputConfig {
                 s.push_str("    - table_translator@emoji\n");
             }
         }
+        if !fuzzy_rules.is_empty() {
+            s.push_str("  speller/algebra/+:\n");
+            for rule in fuzzy_rules {
+                s.push_str("    - ");
+                s.push_str(rule);
+                s.push('\n');
+            }
+        }
         Some(s)
     }
 }
 
 /// 候选窗外观配置。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
     /// 候选文字字号（pt）。
@@ -240,7 +302,7 @@ impl Default for AppearanceConfig {
 }
 
 /// 词库配置。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DictConfig {
     /// 自定义短语文件名（位于用户数据目录）。
@@ -255,13 +317,59 @@ impl Default for DictConfig {
     }
 }
 
+/// 云端能力配置。默认全部关闭：不联网、不上传任何本地词库/统计。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudConfig {
+    /// 云端能力总开关；关闭时任何组件都不得发起云端请求。
+    pub enabled: bool,
+    /// 云端热词清单地址（可选，开启并配置后才会拉取）。
+    pub hotwords_url: String,
+    /// 是否允许拉取云端热词（需同时开启 `enabled`）。
+    pub pull_hotwords: bool,
+}
+
+impl Default for CloudConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hotwords_url: String::new(),
+            pull_hotwords: false,
+        }
+    }
+}
+
+/// 端到端加密同步配置。默认关闭；口令绝不写入 config.json。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncConfig {
+    /// 是否启用加密同步（文件夹/网盘目录）。
+    pub enabled: bool,
+    /// 同步目录；留空时使用 `<user_data_dir>/sync`。
+    pub dir: String,
+    /// 设备显示名，写入同步包用于诊断。
+    pub device_name: String,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: String::new(),
+            device_name: String::new(),
+        }
+    }
+}
+
 /// 顶层配置。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct XunyinConfig {
     pub input: InputConfig,
     pub appearance: AppearanceConfig,
     pub dict: DictConfig,
+    pub cloud: CloudConfig,
+    pub sync: SyncConfig,
     /// 配置版本。
     pub version: u32,
 }
@@ -272,6 +380,8 @@ impl Default for XunyinConfig {
             input: InputConfig::default(),
             appearance: AppearanceConfig::default(),
             dict: DictConfig::default(),
+            cloud: CloudConfig::default(),
+            sync: SyncConfig::default(),
             version: 1,
         }
     }
@@ -329,10 +439,9 @@ pub fn config_path() -> PathBuf {
 /// 这是**唯一的写入口**：设置中心保存设置、状态栏菜单、服务启动自检都走这里，
 /// 免得三处各写一份、迟早写歪。
 ///
-/// 该删就删：旧版本会把口音（模糊音）规则写进这个补丁（`speller/algebra` 是整体
-/// 替换，最容易把配置和实际行为搞脱节），口音功能移除后它还留在用户目录里。
-/// 这里按配置算出**唯一正确**的内容：不需要补丁时删除文件，返回是否真的改了文件
-/// （调用方据此决定要不要重建索引）。
+/// 该删就删：不需要补丁时删除文件，返回是否真的改了文件（调用方据此决定
+/// 要不要重建索引）。模糊音现在只通过 `speller/algebra/+` 追加，不会覆盖
+/// 方案自带的规则。
 pub fn sync_schema_patch(cfg: &XunyinConfig) -> Result<bool, String> {
     sync_schema_patch_in(cfg, &user_data_dir())
 }
@@ -582,7 +691,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base_dir);
     }
 
-    /// 老配置里可能还带着 `fuzzy` 字段：反序列化必须照常成功（否则升级即丢全部设置）。
+    /// 老配置里可能还带着 `fuzzy` 字段：反序列化必须照常成功，并且重新生效。
     #[test]
     fn old_config_with_fuzzy_field_still_parses() {
         let json = r#"{
@@ -592,5 +701,32 @@ mod tests {
         let cfg: XunyinConfig = serde_json::from_str(json).expect("老配置应能反序列化");
         assert_eq!(cfg.input.page_size, 9, "其他字段不能被带丢");
         assert_eq!(cfg.input.schema, "xunyin_rich");
+        assert_eq!(cfg.input.fuzzy, vec!["n_l", "zh_z"]);
+    }
+
+    #[test]
+    fn fuzzy_rules_append_without_replacing_algebra() {
+        let mut cfg = InputConfig::default();
+        cfg.fuzzy = vec!["zh_z".into(), "n_l".into(), "zh_z".into(), "unknown".into()];
+        let yaml = cfg.schema_patch_yaml().expect("模糊音应生成补丁");
+        assert!(yaml.contains("speller/algebra/+:"), "{yaml}");
+        assert!(!yaml.contains("speller/algebra:"), "不能用整体替换：{yaml}");
+        assert!(yaml.contains("derive/^zh/z/"));
+        assert!(yaml.contains("derive/^n/l/"));
+        assert!(yaml.contains("derive/^l/n/"));
+        assert_eq!(yaml.matches("derive/^zh/z/").count(), 1, "规则应去重");
+        assert!(!yaml.contains("unknown"));
+    }
+
+    #[test]
+    fn cloud_and_sync_are_private_by_default() {
+        let cfg = XunyinConfig::default();
+        assert!(!cfg.cloud.enabled);
+        assert!(!cfg.cloud.pull_hotwords);
+        assert!(cfg.cloud.hotwords_url.is_empty());
+        assert!(!cfg.sync.enabled);
+        assert!(cfg.sync.dir.is_empty());
+        assert!(cfg.input.fuzzy.is_empty());
+        assert_eq!(cfg.input.scene, "general");
     }
 }

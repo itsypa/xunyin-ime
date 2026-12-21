@@ -550,6 +550,9 @@ fn worker() {
             pid,
             last_error: detail,
         });
+        // 新连接已经预热完成：清掉上一次超时留下的暂停期。
+        // 否则服务崩溃后即使 500ms 内就重连成功，按键仍会被 PAUSE_MS 挡在门外。
+        PAUSE_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
         crate::tsf_log!(
             "svc: 引擎预热完成（{} ms）→ 按键交给服务",
             t0.elapsed().as_millis()

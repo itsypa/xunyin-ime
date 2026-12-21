@@ -198,28 +198,6 @@ fn mem_pos_set(v: (i32, i32)) {
     *mem_pos().lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
 }
 
-fn work_area() -> RECT {
-    unsafe {
-        let mut mi = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            rcMonitor: RECT::default(),
-            rcWork: RECT::default(),
-            dwFlags: 0,
-        };
-        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST);
-        if GetMonitorInfoW(mon, &mut mi).as_bool() {
-            mi.rcWork
-        } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            }
-        }
-    }
-}
-
 fn ensure_window_class() -> bool {
     static ATOM: OnceLock<u16> = OnceLock::new();
     if ATOM.get().is_some() {
@@ -352,8 +330,7 @@ impl Panel {
         (self.px(PANEL_W), self.px(PANEL_H))
     }
 
-    fn refresh_dpi(&mut self) {
-        let s = dpi_scale(self.hwnd);
+    fn set_scale(&mut self, s: f32) {
         if (s - self.scale).abs() > 0.01 {
             self.scale = s;
             unsafe {
@@ -365,6 +342,15 @@ impl Panel {
         }
     }
 
+    fn refresh_dpi(&mut self) {
+        self.set_scale(dpi_scale(self.hwnd));
+    }
+
+    /// 按 (x, y) 所在显示器的 DPI 刷新缩放与字体。
+    fn refresh_dpi_at(&mut self, x: i32, y: i32) {
+        self.set_scale(crate::monitor::dpi_scale_for_point(x, y));
+    }
+
     fn show(&mut self) {
         unsafe {
             if IsWindowVisible(self.hwnd).as_bool() {
@@ -372,19 +358,27 @@ impl Panel {
                 return;
             }
         }
-        self.refresh_dpi();
         self.hover = -1;
         self.pressed = -1;
-        let (x, y) = if let Some(p) = mem_pos_get() {
+        let (cx, cy) = crate::monitor::cursor_pos().unwrap_or((0, 0));
+        let (x0, y0) = if let Some(p) = mem_pos_get() {
             p
         } else {
-            let wa = work_area();
-            let (w, h) = self.win_size();
-            let p = (wa.right - w - 12, wa.bottom - h - 56);
-            mem_pos_set(p);
-            p
+            // 默认：显示在光标所在显示器右下（状态栏上方），不是写死的主屏。
+            let wa = crate::monitor::work_area_for_point(cx, cy);
+            let s = crate::monitor::dpi_scale_for_point(cx, cy);
+            let (w, h) = (
+                ((PANEL_W as f32) * s).round() as i32,
+                ((PANEL_H as f32) * s).round() as i32,
+            );
+            (wa.right - w - 12, wa.bottom - h - 56)
         };
+        // 会话内记住的坐标可能属于已拔掉的显示器/已变化的缩放：先按目标点定 DPI，
+        // 再夹到最近显示器的工作区。
+        self.refresh_dpi_at(x0, y0);
         let (w, h) = self.win_size();
+        let (x, y) = crate::monitor::clamp_to_nearest_monitor(x0, y0, w, h);
+        mem_pos_set((x, y));
         unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -588,6 +582,34 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 p.paint();
                 LRESULT(0)
             }
+            WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                // 分辨率/缩放/工作区变化：可见时按新环境刷新字体与尺寸并夹回可见区。
+                if msg == WM_SETTINGCHANGE
+                    && wparam.0 != windows::Win32::UI::WindowsAndMessaging::SPI_SETWORKAREA
+                        .0 as usize
+                {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                if IsWindowVisible(hwnd).as_bool() {
+                    let (x0, y0) = mem_pos_get().unwrap_or((0, 0));
+                    p.refresh_dpi_at(x0, y0);
+                    let (w, h) = p.win_size();
+                    let (x, y) = crate::monitor::clamp_to_nearest_monitor(x0, y0, w, h);
+                    mem_pos_set((x, y));
+                    SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_NOREDRAW,
+                    );
+                    apply_region(hwnd, w, h, p.px(12));
+                    InvalidateRect(Some(hwnd), None, true);
+                }
+                LRESULT(0)
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_SETCURSOR => {
                 if let Ok(c) = LoadCursorW(None, IDC_ARROW) {
@@ -624,13 +646,22 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     }
                     if p.dragged {
                         let (win_x, win_y) = p.drag_win;
-                        let mut x = win_x + (pt.x - cur_x);
-                        let mut y = win_y + (pt.y - cur_y);
-                        let wa = work_area();
+                        // 光标所在显示器的工作区：面板可以拖到副屏/不同缩放屏幕。
+                        let wa = crate::monitor::work_area_for_point(pt.x, pt.y);
+                        // 按目标显示器 DPI 更新缩放/字体，再算尺寸。
+                        p.refresh_dpi_at(pt.x, pt.y);
                         let (w, h) = p.win_size();
-                        x = x.clamp(wa.left - w + 40, wa.right - 40);
-                        y = y.clamp(wa.top, wa.bottom - h + 20);
+                        let (x, y) = crate::monitor::clamp_to_work_area(
+                            win_x + (pt.x - cur_x),
+                            win_y + (pt.y - cur_y),
+                            w,
+                            h,
+                            wa,
+                        );
                         mem_pos_set((x, y));
+                        let mut cur = RECT::default();
+                        let size_changed = GetWindowRect(hwnd, &mut cur).is_ok()
+                            && ((cur.right - cur.left) != w || (cur.bottom - cur.top) != h);
                         SetWindowPos(
                             hwnd,
                             Some(HWND_TOPMOST),
@@ -638,8 +669,16 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                             y,
                             w,
                             h,
-                            SWP_NOACTIVATE | SWP_NOREDRAW,
+                            if size_changed {
+                                SWP_NOACTIVATE
+                            } else {
+                                SWP_NOACTIVATE | SWP_NOREDRAW
+                            },
                         );
+                        if size_changed {
+                            apply_region(hwnd, w, h, p.px(12));
+                            InvalidateRect(Some(hwnd), None, true);
+                        }
                     }
                 } else {
                     let idx = hit_symbol(p, mx, my);

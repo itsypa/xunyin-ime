@@ -8,13 +8,16 @@
 //! 以及数据目录解析工具。
 
 pub mod assoc;
+pub mod assist;
 pub mod blocklist;
+pub mod cloud;
 pub mod config;
 pub mod glyph;
 pub mod keycode;
 pub mod lunar;
 mod lunar_table;
 pub mod phrases;
+pub mod hotwords;
 pub mod quick_input;
 pub mod preedit;
 pub mod reload;
@@ -23,6 +26,7 @@ pub mod rime_ffi;
 pub mod schema_list;
 pub mod stats;
 pub mod svc_proto;
+pub mod sync;
 pub mod web_mode;
 
 pub use config::{XunyinConfig, load_config, save_config, user_data_dir};

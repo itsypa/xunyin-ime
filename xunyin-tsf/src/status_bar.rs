@@ -24,9 +24,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint, GetDC,
-    GetDeviceCaps, GetMonitorInfoW, HBRUSH, MonitorFromPoint, ReleaseDC, SelectObject,
+    GetDeviceCaps, HBRUSH, ReleaseDC, SelectObject,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS,
-    HGDIOBJ, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    HGDIOBJ, LOGPIXELSX, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
@@ -542,15 +542,23 @@ impl StatusBar {
     }
 
     fn pos(&self) -> (i32, i32) {
-        if let Some(p) = mem_pos_get() {
+        if let Some((x, y)) = mem_pos_get() {
+            // 显示器拔出/分辨率变化后，旧坐标可能已经落在屏幕外/屏幕缝里：
+            // 按窗口所在（或最近）显示器的工作区拉回来，并同步回记忆。
+            let (ww, wh) = self.size_at(x, y);
+            let p = crate::monitor::clamp_to_nearest_monitor(x, y, ww, wh);
+            if p != (x, y) {
+                mem_pos_set(p);
+            }
             return p;
         }
-        // 默认：工作区右下角，紧贴任务栏上方与右侧边缘
-        let r = work_area();
-        let (ww, wh) = self.win_size();
+        // 默认：光标所在显示器的工作区右下角，紧贴任务栏上方与右侧边缘
+        let (cx, cy) = crate::monitor::cursor_pos().unwrap_or((0, 0));
+        let r = crate::monitor::work_area_for_point(cx, cy);
+        let (ww, wh) = self.size_at(cx, cy);
         // 边距走配置（appearance.bar_margin），改 config.json 重载即生效，不用重编 DLL
         let m = (xunyin_rime::config::load_config().appearance.bar_margin as i32).max(0);
-        let p = (r.right - ww - m, r.bottom - wh - m);
+        let p = crate::monitor::clamp_to_work_area(r.right - ww - m, r.bottom - wh - m, ww, wh, r);
         mem_pos_set(p);
         p
     }
@@ -572,8 +580,9 @@ impl StatusBar {
         }
     }
 
-    fn win_size(&self) -> (i32, i32) {
-        let s = self.dpi_scale();
+    /// 按 (x, y) 所在显示器的 DPI 计算窗口像素尺寸。
+    fn size_at(&self, x: i32, y: i32) -> (i32, i32) {
+        let s = crate::monitor::dpi_scale_for_point(x, y);
         (
             ((WIDTH as f32) * s).round() as i32,
             ((HEIGHT as f32) * s).round() as i32,
@@ -595,7 +604,8 @@ impl StatusBar {
             self.punct.get(),
             crate::symbol_panel::visible(),
         );
-        let (ww, wh) = self.win_size();
+        // 目标点所在显示器的 DPI，而不是窗口当前（可能还在旧屏）的 DPI。
+        let (ww, wh) = self.size_at(x, y);
         let frame = if ww as usize == ASSET_W && wh as usize == ASSET_H {
             frame2x
         } else {
@@ -1226,28 +1236,6 @@ fn create_hwnd() -> HWND {
     }
 }
 
-fn work_area() -> RECT {
-    unsafe {
-        let mut mi = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            rcMonitor: RECT::default(),
-            rcWork: RECT::default(),
-            dwFlags: 0,
-        };
-        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST);
-        if GetMonitorInfoW(mon, &mut mi).as_bool() {
-            mi.rcWork
-        } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            }
-        }
-    }
-}
-
 /// 双线性缩放 BGRA 帧（2 倍资源 → 目标窗口像素尺寸）。
 fn scale_frame(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
     let mut out = vec![0u8; dw * dh * 4];
@@ -1356,6 +1344,19 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 SetCapture(hwnd);
                 LRESULT(0)
             }
+            WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                // 工作区/分辨率/缩放变化：重新按目标点所在显示器夹取位置并重绘。
+                // WM_SETTINGCHANGE 只有 SPI_SETWORKAREA 与窗口位置相关，其余系统设置忽略。
+                if msg == WM_SETTINGCHANGE
+                    && wparam.0 != windows::Win32::UI::WindowsAndMessaging::SPI_SETWORKAREA
+                        .0 as usize
+                {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                this.hover.set(-1);
+                this.push();
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
                 if this.dragging.get() {
                     let mut pt = POINT::default();
@@ -1374,14 +1375,28 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     }
                     if this.dragged.get() {
                         let (win_x, win_y) = this.drag_win.get();
-                        let mut x = win_x + (pt.x - cur_x);
-                        let mut y = win_y + (pt.y - cur_y);
-                        let wa = work_area();
-                        let (ww, wh) = this.win_size();
-                        x = x.clamp(wa.left - ww + 24, wa.right - 24);
-                        y = y.clamp(wa.top - 10, wa.bottom - wh + 10);
+                        let s = crate::monitor::dpi_scale_for_point(pt.x, pt.y);
+                        let ww = ((WIDTH as f32) * s).round() as i32;
+                        let wh = ((HEIGHT as f32) * s).round() as i32;
+                        // 用光标所在显示器的工作区：允许把状态栏拖到副屏，
+                        // 跨到不同缩放的屏幕时按新屏 DPI 重绘。
+                        let wa = crate::monitor::work_area_for_point(pt.x, pt.y);
+                        let (x, y) = crate::monitor::clamp_to_work_area(
+                            win_x + (pt.x - cur_x),
+                            win_y + (pt.y - cur_y),
+                            ww,
+                            wh,
+                            wa,
+                        );
                         mem_pos_set((x, y));
-                        // 内容由 ULW 提供，纯移动不重绘，避免闪烁
+                        let mut cur = RECT::default();
+                        let size_changed = GetWindowRect(hwnd, &mut cur).is_ok()
+                            && ((cur.right - cur.left) != ww || (cur.bottom - cur.top) != wh);
+                        let flags = if size_changed {
+                            SWP_NOACTIVATE
+                        } else {
+                            SWP_NOACTIVATE | SWP_NOREDRAW
+                        };
                         SetWindowPos(
                             hwnd,
                             Some(HWND_TOPMOST),
@@ -1389,8 +1404,12 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                             y,
                             ww,
                             wh,
-                            SWP_NOACTIVATE | SWP_NOREDRAW,
+                            flags,
                         );
+                        if size_changed {
+                            // ULW 会同时更新窗口坐标/尺寸，按新 DPI 重新合成一帧
+                            this.push_at(x, y);
+                        }
                     }
                 } else {
                     let s = this.dpi_scale();
@@ -1627,7 +1646,12 @@ mod asset_tests {
     }
 
     fn tmp_dir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("xunyin-skin-test-{tag}"));
+        // 优先落在 crate 的 target/ 下：工作区目录可能带低完整性标签，
+        // 从那里启动的测试进程写不了 %TEMP%（中等完整性），但写得进工作区。
+        let root = std::env::current_dir()
+            .map(|p| p.join("target").join("test-tmp"))
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let d = root.join(format!("xunyin-skin-test-{tag}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

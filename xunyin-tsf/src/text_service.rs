@@ -1047,10 +1047,12 @@ impl TextService_Impl {
                 Err(_) => None,
             };
             if cfg.input.enable_assoc {
-                if let Some((p, t)) = prev {
-                    // 隔太久的不算「接着打」，避免学出无意义的搭配
-                    if t.elapsed() < std::time::Duration::from_secs(5) {
-                        xunyin_rime::assoc::learn_and_maybe_save(&p, &commit);
+                // 隐私模式：只读已有联想，不写入新的「上一词 → 本词」关系。
+                if !cfg.input.private_mode {
+                    if let Some((p, t)) = &prev {
+                        if t.elapsed() < std::time::Duration::from_secs(5) {
+                            xunyin_rime::assoc::learn_and_maybe_save(p, &commit);
+                        }
                     }
                 }
                 let followers = if is_candidate_select_key(vk) {
@@ -1945,6 +1947,9 @@ mod tests {
     /// 返回的指针可能不同（偏移），只要 QI 成功即可。
     #[test]
     fn all_tsf_interfaces_qi() {
+        let _serial = crate::lifetime::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let obj: ComObject<TextService> = ComObject::new(TextService::new());
         let unknown: windows_core::IUnknown = obj.cast().unwrap();
 
