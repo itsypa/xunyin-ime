@@ -142,6 +142,8 @@ pub struct SharedState {
     pub ascii_mode: bool,
     pub full_shape: bool,
     pub ascii_punct: bool,
+    /// 服务端是否处于组合状态（由服务回复同步；不依赖异步编辑会话是否已成功）。
+    pub service_composing: bool,
     pub composition: Option<ITfComposition>,
     /// `ITfThreadMgrEventSink` 的 advise cookie（Deactivate 时必须 UnadviseSink，
     /// 否则 MSCTF 会一直向已经失活的 TIP 派发焦点事件，且模块永远无法安全卸载）。
@@ -243,8 +245,14 @@ impl TextService_Impl {
             if showing {
                 let _ = self.schedule_edit(context, "", "", 0);
             }
+            if let Ok(mut st) = self.shared.lock() {
+                st.service_composing = false;
+            }
             crate::candidate_window::hide_candidates();
             return false;
+        }
+        if let Ok(mut st) = self.shared.lock() {
+            st.service_composing = !r.preedit.is_empty();
         }
         // 记录输入上下文与焦点文档（点击选字 / 候选窗定位依赖）
         {
@@ -528,7 +536,7 @@ impl TextService_Impl {
         {
             return None;
         }
-        let composing = match engine::ensure_engine() {
+        let composing = match engine::engine() {
             Some(arc) => arc
                 .lock()
                 .map(|mut e| e.is_composing())
@@ -557,7 +565,7 @@ impl TextService_Impl {
             } else {
                 crate::tsf_log!("overlay: 上屏 1 项（{} 字）", text.chars().count());
             }
-            if let Some(arc) = engine::ensure_engine() {
+            if let Some(arc) = engine::engine() {
                 if let Ok(mut e) = arc.lock() {
                     e.clear_composition(); // 丢掉 rq 之类的拼音
                 }
@@ -578,7 +586,7 @@ impl TextService_Impl {
         // 部分选词：librime 把选中的词并进组合串、剩下的拼音留在组合里
         // （"寸zai"）。记下新的组合串与候选，稍后只更新组合、不结束输入。
         let mut partial: Option<(String, usize, Vec<(String, String)>, usize, usize, usize)> = None;
-        if let Some(arc) = engine::ensure_engine() {
+        if let Some(arc) = engine::engine() {
             if let Ok(mut e) = arc.lock() {
                 // 页内下标 → librime 的「当前页选词」接口。用全局的
                 // select_candidate 在翻页后会选到第一页的词。
@@ -723,8 +731,16 @@ impl TextService_Impl {
         crate::svc::poll();
         if crate::svc::ready() {
             let shift_now = key::key_state_down(0x10);
-            if let Some(reply) = crate::svc::key(vk, mask, shift_now) {
-                return self.apply_service_reply(context, &reply, is_candidate_select_key(vk));
+            match crate::svc::key(vk, mask, shift_now) {
+                crate::svc::KeyOutcome::Reply(reply) => {
+                    return self.apply_service_reply(context, &reply, is_candidate_select_key(vk));
+                }
+                // 请求已送达但超时：服务可能已经处理了，吞掉这颗键避免“服务+本地”双处理
+                crate::svc::KeyOutcome::TimedOut => {
+                    crate::tsf_log!("svc: 服务超时 -> 本键不重复处理，等待服务恢复");
+                    return true;
+                }
+                crate::svc::KeyOutcome::Unsent => {}
             }
             // 服务这条路暂时不通（超时/断开/服务侧报错）：**绝不能吞键**。
             // 吞了就是"切到输入法之后一个字都打不出来"（真实踩过这个坑：请求通道
@@ -755,7 +771,7 @@ impl TextService_Impl {
                 let mut cfg = xunyin_rime::config::load_config();
                 cfg.input.ascii_punct = !cfg.input.ascii_punct;
                 let _ = xunyin_rime::config::save_config(&cfg);
-                if let Some(engine_arc) = engine::ensure_engine() {
+                if let Some(engine_arc) = engine::ensure_engine_async() {
                     if let Ok(mut e) = engine_arc.lock() {
                         e.refresh_options(vec![
                             ("ascii_punct".into(), cfg.input.ascii_punct),
@@ -773,7 +789,7 @@ impl TextService_Impl {
             }
             // Ctrl+空格 切换中英（可选设置；默认关，用裸 Shift 切换）
             if vk == 0x20 && cached_cfg().input.toggle_key == "ctrl_space" {
-                if let Some(engine_arc) = engine::ensure_engine() {
+                if let Some(engine_arc) = engine::ensure_engine_async() {
                     if let Ok(mut e) = engine_arc.lock() {
                         let mode = e.get_option("ascii_mode");
                         e.set_option("ascii_mode", !mode);
@@ -783,6 +799,11 @@ impl TextService_Impl {
                         crate::tsf_log!("keydown: Ctrl+Space -> ascii_mode {} -> {}", mode, !mode);
                         crate::status_bar::refresh_status_bar(&self.shared);
                     }
+                } else {
+                    if let Ok(mut st) = self.shared.lock() {
+                        st.ascii_mode = !st.ascii_mode;
+                    }
+                    crate::status_bar::refresh_status_bar(&self.shared);
                 }
                 return true;
             }
@@ -795,8 +816,8 @@ impl TextService_Impl {
             crate::tsf_log!("keydown: vk=0x{vk:02X} mask=0x{mask:X} -> passthrough (ctrl/alt)");
             return false;
         }
-        let Some(engine_arc) = engine::ensure_engine() else {
-            crate::tsf_log!("keydown: vk=0x{vk:02X} -> no engine");
+        let Some(engine_arc) = engine::ensure_engine_async() else {
+            crate::tsf_log!("keydown: vk=0x{vk:02X} -> 本地兜底引擎初始化中，本键放行");
             return false;
         };
         let mut eng = match engine_arc.lock() {
@@ -1326,7 +1347,7 @@ fn test_key(shared: &Arc<Mutex<SharedState>>, vk: u32, lparam: usize) -> bool {
         if service {
             shared
                 .lock()
-                .map(|st| st.composition.is_some())
+                .map(|st| st.composition.is_some() || st.service_composing)
                 .unwrap_or(false)
         } else {
             engine::engine()
@@ -1337,6 +1358,14 @@ fn test_key(shared: &Arc<Mutex<SharedState>>, vk: u32, lparam: usize) -> bool {
     let backend = || service || engine::engine().is_some();
     // Ctrl+.：中英标点切换（本输入法消费）
     if mask & kRimeModifierControl != 0 && mask & kRimeModifierAlt == 0 && vk == 0xBE {
+        return true;
+    }
+    // Ctrl+空格（可选设置 toggle_key=ctrl_space）：必须在下面的通用 Ctrl 过滤之前放行
+    if mask & kRimeModifierControl != 0
+        && mask & kRimeModifierAlt == 0
+        && vk == 0x20
+        && cached_cfg().input.toggle_key == "ctrl_space"
+    {
         return true;
     }
     // Ctrl+数字：删词。**只在组合中**接管——否则会把浏览器的 Ctrl+1..9
@@ -1422,14 +1451,38 @@ fn lock_error<T>(_: std::sync::PoisonError<T>) -> windows_core::Error {
     windows_core::Error::from(windows::Win32::Foundation::E_FAIL)
 }
 
+/// 清掉本进程中回退引擎（服务不可用时的本地引擎）未上屏的组合串。
+/// 只在真正持有引擎时才会锁它，避免在宿主进程里触发懒初始化。
+fn clear_local_engine_composition() {
+    if let Some(eng) = engine::engine() {
+        if let Ok(mut e) = eng.lock() {
+            if e.is_composing() {
+                e.clear_composition();
+            }
+        }
+    }
+}
+
+/// 异步通知服务端重置组合/叠加候选；不阻塞 TSF 线程与宿主消息循环。
+fn reset_service_async() {
+    if crate::svc::ready() {
+        crate::lifetime::pin_runtime("svc reset");
+        std::thread::spawn(|| {
+            let _ = crate::svc::command("reset");
+        });
+    }
+}
+
 // ---------------- ITfTextInputProcessor ----------------
 
 impl ITfTextInputProcessor_Impl for TextService_Impl {
     fn Activate(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32) -> Result<()> {
         crate::tsf_log!("TSF Activate: tid={tid}");
-        // 引擎懒初始化（失败不阻断激活，按键将放行给应用）
-        if engine::ensure_engine().is_none() {
-            crate::tsf_log!("TSF Activate: engine init failed; keys will pass through");
+        // 先把服务客户端拉起来；服务可用时不在宿主进程里同步构建本地引擎
+        // （本地首次部署可能要 20 秒，会把应用激活卡住）。
+        crate::svc::poll();
+        if !crate::svc::ready() {
+            crate::tsf_log!("TSF Activate: service not ready; local fallback initializes in background on first key");
         }
         let tim = ptim
             .cloned()
@@ -1500,7 +1553,13 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         // 显示状态栏（搜狗式）
         {
             let cfg = xunyin_rime::config::load_config();
-            let (ascii, full, punct) = match engine::engine() {
+            let (ascii, full, punct) = if crate::svc::ready() {
+                match crate::svc::status() {
+                    Some(r) => (r.ascii, r.full, r.punct),
+                    None => (cfg.input.ascii_mode, cfg.input.full_shape, cfg.input.ascii_punct),
+                }
+            } else {
+                match engine::engine() {
                 Some(eng) => match eng.lock() {
                     Ok(e) => e
                         .get_status()
@@ -1513,6 +1572,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
                     Err(_) => (cfg.input.ascii_mode, cfg.input.full_shape, cfg.input.ascii_punct),
                 },
                 None => (cfg.input.ascii_mode, cfg.input.full_shape, cfg.input.ascii_punct),
+                }
             };
             // 状态栏总开关（设置 → 外观主题 → 状态栏）
             if cfg.appearance.show_status_bar {
@@ -1521,8 +1581,6 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
                 crate::status_bar::hide_status_bar();
             }
         }
-        // 激活时就拉起服务客户端：服务先起来，用户开始打字时它已经在跑了
-        crate::svc::poll();
         crate::tsf_log!("TSF Activate: done");
         Ok(())
     }
@@ -1549,6 +1607,11 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             st.caret_origin = None;
             st.comp_rect = None;
             st.composition = None;
+            st.last_preedit.clear();
+            st.preedit_len = 0;
+            st.caret = 0;
+            st.overlay.clear();
+            st.service_composing = false;
             st.shift_down = false;
             st.shift_chord = false;
             st.pending_caret = 0;
@@ -1577,6 +1640,8 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         }
         crate::status_bar::hide_status_bar();
         crate::candidate_window::hide_candidates();
+        clear_local_engine_composition();
+        reset_service_async();
         Ok(())
     }
 }
@@ -1620,12 +1685,17 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                 .unwrap_or(true);
             st.focused_doc = pdimfocus.cloned();
             if changed {
-                had_comp = st.composition.is_some();
+                had_comp = st.composition.is_some() || st.service_composing;
                 // 焦点切到另一个文档：旧的组合/锚点已失效，隐藏候选窗
                 crate::tsf_log!("OnSetFocus: document changed -> reset caret anchor");
                 st.caret_origin = None;
                 st.comp_rect = None;
                 st.composition = None;
+                st.last_preedit.clear();
+                st.preedit_len = 0;
+                st.caret = 0;
+                st.overlay.clear();
+                st.service_composing = false;
                 // 旧上下文所属的文档可能已经被应用 uninit：继续拿着它去
                 // RequestEditSession 会让 MSCTF 访问已释放的 TextStore。
                 // 下一次按键/组合会重新写入 last_context。
@@ -1639,12 +1709,9 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         // 本端把组合扔了，服务那边的引擎必须一起扔：否则同一个进程里换了文档
         // （资源管理器搜索框 → 重命名框）后，上一段没上屏的组合还留在服务里，
         // 数字 1-9 被它当成选词、`-`/`=` 被当成翻页——表现就是“数字键打不出来”。
-        if had_comp && crate::svc::ready() {
-            if let Some(r) = crate::svc::command("reset") {
-                if !r.commit.is_empty() {
-                    crate::tsf_log!("OnSetFocus: reset 带出上屏 {} 字（已丢弃）", r.commit.chars().count());
-                }
-            }
+        if had_comp {
+            clear_local_engine_composition();
+            reset_service_async();
             crate::candidate_window::hide_candidates();
         }
         Ok(())

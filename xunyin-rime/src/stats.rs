@@ -113,6 +113,9 @@ pub fn load() -> Stats {
     // 跨天后先把今天的数字清零再显示，免得界面显示昨天的成绩
     let today = today();
     if !s.date.is_empty() && s.date != today {
+        if s.today_chars > 0 || s.today_commits > 0 {
+            s.days = s.days.saturating_add(1);
+        }
         s.date = today;
         s.today_chars = 0;
         s.today_commits = 0;
@@ -123,17 +126,10 @@ pub fn load() -> Stats {
 }
 
 pub fn save(s: &Stats) {
-    let dir = crate::config::user_data_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
     let Ok(text) = serde_json::to_string_pretty(s) else {
         return;
     };
-    let tmp = dir.join("stats.json.tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, path());
-    }
+    let _ = crate::fsutil::write_atomic(&path(), text.as_bytes());
 }
 
 /// 记一次上屏（`chars` = 上屏字数）。返回更新后的统计。

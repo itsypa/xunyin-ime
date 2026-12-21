@@ -172,6 +172,7 @@ pub fn eval_expr(src: &str) -> Option<f64> {
     let mut p = ExprParser {
         chars: src.chars().filter(|c| !c.is_whitespace()).collect(),
         pos: 0,
+        depth: 0,
     };
     let v = p.expr()?;
     if p.pos != p.chars.len() {
@@ -195,6 +196,7 @@ fn format_number(v: f64) -> String {
 struct ExprParser {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
 }
 
 impl ExprParser {
@@ -238,6 +240,15 @@ impl ExprParser {
         }
     }
     fn unary(&mut self) -> Option<f64> {
+        if self.depth >= 64 {
+            return None; // 防止恶意/异常输入把递归下降吃爆栈
+        }
+        self.depth += 1;
+        let r = self.unary_inner();
+        self.depth -= 1;
+        r
+    }
+    fn unary_inner(&mut self) -> Option<f64> {
         if self.eat('-') {
             return Some(-self.unary()?);
         }
@@ -298,6 +309,7 @@ fn number_to_cn(n: i64, digits: &[&str; 10], upper: bool) -> String {
         ("万", 10_000),
         ("亿", 100_000_000),
         ("兆", 1_000_000_000_000),
+        ("京", 10_000_000_000_000_000),
     ];
     let mut groups: Vec<(u64, &str)> = Vec::new();
     for (name, base) in units.iter().rev() {

@@ -928,13 +928,22 @@ impl StatusBar {
                 CMD_REDEPLOY => {
                     // 重建索引 + 本进程重载 + 通知其他宿主进程重载（无需重启应用）
                     crate::tsf_log!("status bar menu: 重新部署（重建索引）");
-                    engine::deploy_here_then_notify_others();
+                    if crate::svc::ready() {
+                        // 服务化时由常驻服务统一部署一次，各宿主只重建引擎读新索引
+                        let _ = crate::svc::command("redeploy");
+                    } else {
+                        engine::deploy_here_then_notify_others();
+                    }
                 }
                 CMD_RELOAD => {
                     crate::tsf_log!("status bar menu: 重载配置");
-                    engine::request_reload("reload");
-                    // 本进程立刻响应，不等下一轮轮询
-                    engine::poll_reload();
+                    if crate::svc::ready() {
+                        let _ = crate::svc::command("reload");
+                    } else {
+                        engine::request_reload("reload");
+                        // 本进程立刻响应，不等下一轮轮询
+                        engine::poll_reload();
+                    }
                 }
                 CMD_OPEN_DATA => open_dir(&xunyin_rime::config::user_data_dir()),
                 CMD_SKIN_DIR => {
@@ -1503,28 +1512,21 @@ fn latest_shared() -> Option<Arc<Mutex<SharedState>>> {
 
 fn bar_hwnd() -> Option<HWND> {
     THREAD_STARTED.get_or_init(|| {
+        // 先在调用线程钉住模块，再创建 UI 线程：否则线程刚 spawn 还没执行到
+        // pin_runtime 时宿主释放最后一个对象，DLL 可能被卸载而新线程踩空。
+        crate::lifetime::pin_runtime("状态栏");
         let _ = std::thread::Builder::new()
             .name("xunyin-statusbar".into())
             .spawn(ui_thread_entry);
     });
     let g = BAR_HWND.get_or_init(|| Mutex::new(None));
-    let mut guard = match g.lock() {
+    let guard = match g.lock() {
         Ok(x) => x,
         Err(e) => e.into_inner(),
     };
-    if guard.is_none() {
-        for _ in 0..200 {
-            drop(guard);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            guard = match g.lock() {
-                Ok(x) => x,
-                Err(e) => e.into_inner(),
-            };
-            if guard.is_some() {
-                break;
-            }
-        }
-    }
+    // 不在调用线程轮询等待窗口创建：这条路径在每次按键上，窗口创建失败或
+    // 初始化慢时最多会卡住宿主 1 秒。窗口没建好就先返回 None，下一次再投递。
+    let guard = guard;
     (*guard).map(|h| HWND(h as *mut core::ffi::c_void))
 }
 
@@ -1573,6 +1575,20 @@ fn ui_thread_entry() {
 
 /// 显示/更新状态栏（TSF 线程调用，投递给 UI 线程）。
 pub fn show_status_bar(shared: Arc<Mutex<SharedState>>, ascii: bool, full: bool, punct: bool) {
+    // 设置里关闭状态栏后，每次按键/焦点变化仍会走到这里；
+    // 必须尊重当前配置，否则刚隐藏下一次按键又把它显示出来。
+    if !xunyin_rime::config::load_config()
+        .appearance
+        .show_status_bar
+    {
+        LATEST_SHARED
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        hide_status_bar();
+        return;
+    }
     *LATEST_SHARED
         .get_or_init(|| Mutex::new(None))
         .lock()

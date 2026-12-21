@@ -49,7 +49,7 @@ impl Buf {
     pub fn push(&mut self, ch: char) -> bool {
         let ok = ch.is_ascii_alphanumeric()
             || match self.kind {
-                Kind::Url => matches!(ch, '.' | '-' | '/' | ':' | '_'),
+                Kind::Url => matches!(ch, '.' | '-' | '/' | ':' | '_' | '=' | '+' | '?' | '&' | '%' | '#'),
                 Kind::Email => matches!(ch, '.' | '-' | '_' | '+'),
             };
         if ok {
@@ -75,9 +75,16 @@ impl Buf {
     pub fn candidates(&self) -> Vec<(String, String)> {
         match self.kind {
             Kind::Email => {
-                let local = self.text.trim_end_matches('@');
+                let (local, domain) = match self.text.split_once('@') {
+                    Some((l, d)) => (l, d),
+                    None => (self.text.as_str(), ""),
+                };
                 if local.is_empty() {
                     return Vec::new();
+                }
+                // 已经写了域名部分：原样给出，别再拼成 zhangsan@qq@qq.com
+                if !domain.is_empty() {
+                    return vec![(self.text.clone(), "邮箱".to_string())];
                 }
                 MAIL_HOSTS
                     .iter()
@@ -88,6 +95,10 @@ impl Buf {
                 let rest = self.text.strip_prefix("www.").unwrap_or(&self.text);
                 if rest.is_empty() {
                     return Vec::new();
+                }
+                // 已经进入路径/端口/带账号的 URL：原样给出，不再拼 TLD
+                if rest.contains('/') || rest.contains(':') || rest.contains('@') {
+                    return vec![(self.text.clone(), "网址".into())];
                 }
                 // 已经写了完整域名（结尾是常见顶级域）就别再拼后缀，原样给它
                 if TLDS.iter().any(|t| rest.ends_with(&format!(".{t}"))) {
@@ -110,6 +121,8 @@ pub fn char_for_key(vk: u32, shift: bool) -> Option<char> {
         0xBE => Some(if shift { '>' } else { '.' }),
         0xBD => Some(if shift { '_' } else { '-' }),
         0xBF => Some(if shift { '?' } else { '/' }),
+        0xBA => Some(if shift { ':' } else { ';' }),
+        0xBB => Some(if shift { '+' } else { '=' }),
         0x30..=0x39 => char::from_u32('0' as u32 + (vk - 0x30)),
         0x41..=0x5A => {
             let c = char::from_u32('a' as u32 + (vk - 0x41))?;

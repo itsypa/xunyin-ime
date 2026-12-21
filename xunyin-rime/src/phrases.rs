@@ -113,11 +113,21 @@ pub fn parse_rows(content: &str) -> Vec<Row> {
 
 /// 条目序列化回文件内容。
 pub fn format_rows(rows: &[Row]) -> String {
-    let mut s = String::from("# 迅音输入法 自定义短语（与 Rime 的 custom_phrase.txt 同一份）\n");
-    s.push_str("# 格式：词条<TAB>编码[<TAB>权重]；编码可写多个（空格分隔）\n");
+    const HEADER1: &str = "# 迅音输入法 自定义短语（与 Rime 的 custom_phrase.txt 同一份）";
+    const HEADER2: &str = "# 格式：词条<TAB>编码[<TAB>权重]；编码可写多个（空格分隔）";
+    let mut s = String::new();
+    s.push_str(HEADER1);
+    s.push('\n');
+    s.push_str(HEADER2);
+    s.push('\n');
     for r in rows {
         match r {
             Row::Comment(c) => {
+                // 旧版本每次写入都追加一份文件头，读回来会被当成普通注释；
+                // 这里统一规范成文件顶部唯一一份，避免文件无限膨胀。
+                if c.trim() == HEADER1 || c.trim() == HEADER2 {
+                    continue;
+                }
                 s.push_str(c);
                 s.push('\n');
             }
@@ -146,12 +156,8 @@ pub fn read_rows() -> Vec<Row> {
 /// 写回整份文件（先写临时文件再改名，避免写一半被服务读到）。
 pub fn write_rows(rows: &[Row]) -> Result<(), String> {
     let p = path();
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let tmp = p.with_extension("txt.tmp");
-    std::fs::write(&tmp, format_rows(rows)).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
+    let content = format_rows(rows);
+    crate::fsutil::write_atomic(&p, content.as_bytes()).map_err(|e| e.to_string())?;
     invalidate_cache();
     Ok(())
 }

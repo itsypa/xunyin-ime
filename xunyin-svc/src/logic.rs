@@ -212,7 +212,6 @@ impl Logic {
                 }
                 out.consume = true;
                 out.punct = c.input.ascii_punct;
-                xunyin_rime::reload::mark(xunyin_rime::reload::REQUEST_RELOAD);
                 return out;
             }
             // Ctrl+空格：中英切换（可选设置）
@@ -225,8 +224,18 @@ impl Logic {
                 out.consume = true;
                 return out;
             }
-            // Ctrl+数字：删词（当前页第 N 个）
-            if (0x31..=0x39).contains(&vk) && cfg.input.delete_key == "ctrl_digit" {
+            // Ctrl+数字：删词（当前页第 N 个）。
+            // 只有正在组合、或还有叠加候选时才把 Ctrl+数字当成删词；
+            // 空闲状态下不能吞掉，否则所有应用里 Ctrl+1..9 都会失效。
+            if (0x31..=0x39).contains(&vk)
+                && cfg.input.delete_key == "ctrl_digit"
+                && (self
+                    .engine
+                    .as_mut()
+                    .map(|e| e.is_composing())
+                    .unwrap_or(false)
+                    || !self.overlay.is_empty())
+            {
                 let idx = (vk - 0x31) as usize;
                 out.consume = true;
                 self.delete_at(idx, &mut out);
@@ -298,6 +307,9 @@ impl Logic {
                 .map(|e| e.get_option("ascii_mode"))
                 .unwrap_or(false);
             if !ascii_now && !cfg.input.ascii_punct {
+                // 陈旧叠加候选（快捷输入/联想/短语）必须先清掉，
+                // 否则下一次空格或数字仍会提交上一屏的隐藏候选。
+                self.cancel_overlay();
                 out.consume = true;
                 out.commit = "、".into();
                 return out;
@@ -582,10 +594,17 @@ impl Logic {
             ascii: cfg.input.ascii_mode,
             full: cfg.input.full_shape,
             punct: cfg.input.ascii_punct,
-            engine_ok: self.engine().is_some(),
+            engine_ok: self.engine.is_some() && !self.redeploying,
             ..Default::default()
         };
-        self.read_options(&mut out);
+        // 状态查询不做引擎懒初始化（否则状态栏轮询会在空闲时触发首次部署）
+        if !self.redeploying {
+            if let Some(e) = self.engine.as_mut() {
+                out.ascii = e.get_option("ascii_mode");
+                out.full = e.get_option("full_shape");
+                out.punct = e.get_option("ascii_punct");
+            }
+        }
         out
     }
 

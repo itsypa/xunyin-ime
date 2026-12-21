@@ -26,11 +26,7 @@ pub fn mark(action: &str) -> bool {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let tmp = dir.join("reload.request.tmp");
-    if std::fs::write(&tmp, format!("{action} {ms}\n")).is_err() {
-        return false;
-    }
-    std::fs::rename(&tmp, marker_path()).is_ok()
+    crate::fsutil::write_atomic(&marker_path(), format!("{action} {ms}\n").as_bytes()).is_ok()
 }
 
 /// 读取当前请求原文（不存在或读失败返回 None）。

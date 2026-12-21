@@ -162,7 +162,24 @@ pub fn fetch_text(url: &str, max_bytes: usize) -> Result<String, String> {
 
 /// 解析云端热词文本：TAB 文本行，或 JSON 数组/`{"hotwords":[...]}`。
 pub fn parse_payload(text: &str) -> Vec<Entry> {
-    let mut entries = hotwords::parse_file(text);
+    let mut entries: Vec<Entry> = hotwords::parse_file(text)
+        .into_iter()
+        .filter(|e| {
+            let text_ok = !e.text.is_empty()
+                && e.text.chars().count() <= 64
+                && !e.text.chars().any(|c| c.is_control());
+            let code_ok = !e.code.is_empty()
+                && e.code.len() <= 32
+                && e.code
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '\'' || c == '-' || c == '_');
+            let scene_ok = e.scene.is_empty()
+                || e.scene == "general"
+                || e.scene == "all"
+                || crate::config::SCENE_OPTIONS.iter().any(|(id, _)| *id == e.scene);
+            text_ok && code_ok && scene_ok
+        })
+        .collect();
     if !entries.is_empty() {
         return entries;
     }
@@ -230,11 +247,10 @@ pub fn merge_entries(existing: &mut Vec<Entry>, fetched: Vec<Entry>) -> usize {
                 changed += 1;
             }
         } else {
-            if existing.len() >= 2000 {
-                break;
+            if existing.len() < 2000 {
+                existing.push(e);
+                changed += 1;
             }
-            existing.push(e);
-            changed += 1;
         }
     }
     changed

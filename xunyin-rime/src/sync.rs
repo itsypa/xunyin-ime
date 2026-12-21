@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::path::PathBuf;
 
-const MAGIC: &[u8; 8] = b"XYSYNC01";
+const MAGIC: &[u8; 8] = b"XYSYNC02";
+const MAGIC_V1: &[u8; 8] = b"XYSYNC01";
+const ITERS_LEN: usize = 4;
+const MAX_KDF_ITERS: u32 = 5_000_000;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const KDF_ITERS: u32 = 100_000;
@@ -60,7 +63,7 @@ fn random_bytes(buf: &mut [u8]) -> Result<(), String> {
     getrandom::getrandom(buf).map_err(|e| format!("系统随机数失败：{e}"))
 }
 
-/// 加密并编码为自描述文件：`magic(8) | salt(16) | nonce(12) | ciphertext`。
+/// 加密并编码为自描述文件：`magic(8) | iters(4 BE) | salt(16) | nonce(12) | ciphertext`。
 /// 头部（magic+salt+nonce）作为 AAD，篡改头部会导致解密认证失败。
 fn seal_with(
     password: &str,
@@ -74,8 +77,9 @@ fn seal_with(
     }
     let key = pbkdf2_sha256(password.as_bytes(), salt, iterations);
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("密钥初始化失败：{e}"))?;
-    let mut header = Vec::with_capacity(MAGIC.len() + SALT_LEN + NONCE_LEN);
+    let mut header = Vec::with_capacity(MAGIC.len() + ITERS_LEN + SALT_LEN + NONCE_LEN);
     header.extend_from_slice(MAGIC);
+    header.extend_from_slice(&iterations.to_be_bytes());
     header.extend_from_slice(salt);
     header.extend_from_slice(nonce);
     let ct = cipher
@@ -90,24 +94,46 @@ fn open_with(password: &str, data: &[u8]) -> Result<(Vec<u8>, u32), String> {
     if password.is_empty() {
         return Err("同步口令不能为空".into());
     }
-    let need = MAGIC.len() + SALT_LEN + NONCE_LEN + 16;
-    if data.len() < need || &data[..MAGIC.len()] != MAGIC {
+    if data.len() < MAGIC.len() {
         return Err("同步包格式不正确".into());
     }
-    let salt: [u8; SALT_LEN] = data[MAGIC.len()..MAGIC.len() + SALT_LEN]
+    let (iters, header_len) = if &data[..MAGIC.len()] == MAGIC {
+        if data.len() < MAGIC.len() + ITERS_LEN {
+            return Err("同步包头部损坏".into());
+        }
+        let iters = u32::from_be_bytes([
+            data[MAGIC.len()],
+            data[MAGIC.len() + 1],
+            data[MAGIC.len() + 2],
+            data[MAGIC.len() + 3],
+        ]);
+        if iters == 0 || iters > MAX_KDF_ITERS {
+            return Err("同步包的密钥派生参数超出范围".into());
+        }
+        (iters, MAGIC.len() + ITERS_LEN)
+    } else if &data[..MAGIC.len()] == MAGIC_V1 {
+        (KDF_ITERS, MAGIC.len())
+    } else {
+        return Err("同步包格式不正确".into());
+    };
+    let need = header_len + SALT_LEN + NONCE_LEN + 16;
+    if data.len() < need {
+        return Err("同步包格式不正确".into());
+    }
+    let salt: [u8; SALT_LEN] = data[header_len..header_len + SALT_LEN]
         .try_into()
         .map_err(|_| "同步包头部损坏".to_string())?;
-    let nonce: [u8; NONCE_LEN] = data[MAGIC.len() + SALT_LEN..MAGIC.len() + SALT_LEN + NONCE_LEN]
+    let nonce: [u8; NONCE_LEN] = data[header_len + SALT_LEN..header_len + SALT_LEN + NONCE_LEN]
         .try_into()
         .map_err(|_| "同步包头部损坏".to_string())?;
-    let header = &data[..MAGIC.len() + SALT_LEN + NONCE_LEN];
-    let ct = &data[MAGIC.len() + SALT_LEN + NONCE_LEN..];
-    let key = pbkdf2_sha256(password.as_bytes(), &salt, KDF_ITERS);
+    let header = &data[..header_len + SALT_LEN + NONCE_LEN];
+    let ct = &data[header_len + SALT_LEN + NONCE_LEN..];
+    let key = pbkdf2_sha256(password.as_bytes(), &salt, iters);
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("密钥初始化失败：{e}"))?;
     let pt = cipher
         .decrypt(Nonce::from_slice(&nonce), Payload { msg: ct, aad: header })
         .map_err(|_| "口令错误或同步包已被篡改".to_string())?;
-    Ok((pt, KDF_ITERS))
+    Ok((pt, iters))
 }
 
 pub fn sync_dir(cfg: &XunyinConfig) -> PathBuf {
@@ -162,17 +188,21 @@ pub fn push(passphrase: &str) -> Result<String, String> {
     let user_dir = config::user_data_dir();
     let bundle = build_bundle(&cfg, &user_dir);
     let plaintext = serde_json::to_vec(&bundle).map_err(|e| format!("同步包序列化失败：{e}"))?;
+    if plaintext.len() > MAX_BUNDLE_BYTES {
+        return Err("同步包超过大小上限".into());
+    }
     let mut salt = [0u8; SALT_LEN];
     let mut nonce = [0u8; NONCE_LEN];
     random_bytes(&mut salt)?;
     random_bytes(&mut nonce)?;
     let sealed = seal_with(passphrase, &plaintext, &salt, &nonce, KDF_ITERS)?;
+    if sealed.len() > MAX_BUNDLE_BYTES {
+        return Err("同步包超过大小上限".into());
+    }
     let dir = sync_dir(&cfg);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建同步目录失败：{e}"))?;
     let file = sync_file(&cfg);
-    let tmp = file.with_extension("enc.tmp");
-    std::fs::write(&tmp, &sealed).map_err(|e| format!("写入同步包失败：{e}"))?;
-    std::fs::rename(&tmp, &file).map_err(|e| format!("提交同步包失败：{e}"))?;
+    crate::fsutil::write_atomic(&file, &sealed).map_err(|e| format!("写入同步包失败：{e}"))?;
     Ok(format!(
         "已导出加密同步包（{} 字节，设备 {}）到 {}",
         sealed.len(),
@@ -215,28 +245,29 @@ pub fn pull(passphrase: &str) -> Result<String, String> {
 fn bundle_merged_cfg(bundle: &SyncBundle, local: &XunyinConfig) -> XunyinConfig {
     let mut cfg = bundle.config.clone();
     cfg.sync = local.sync.clone();
+    // 云端能力属于本机隐私开关，不能被另一台设备的同步包悄悄打开或改地址
+    cfg.cloud = local.cloud.clone();
     cfg
 }
 
 fn apply_bundle(bundle: &SyncBundle, local: &XunyinConfig) -> Result<(), String> {
     let user_dir = config::user_data_dir();
     std::fs::create_dir_all(&user_dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
-    let cfg = bundle_merged_cfg(bundle, local);
-    config::save_config(&cfg).map_err(|e| format!("保存配置失败：{e}"))?;
+    // 只覆盖同步包里确有内容的词表；空字段表示“对方没有这类数据”，
+    // 不能据此删除本机已有数据。
     for (name, content) in [
         ("custom_phrase.txt", &bundle.custom_phrase),
         ("hotwords.txt", &bundle.hotwords),
         ("assoc.txt", &bundle.assoc),
     ] {
         let target = user_dir.join(name);
-        if content.trim().is_empty() {
-            let _ = std::fs::remove_file(&target);
-        } else {
-            let tmp = target.with_extension("sync.tmp");
-            std::fs::write(&tmp, content).map_err(|e| format!("写入 {name} 失败：{e}"))?;
-            std::fs::rename(&tmp, &target).map_err(|e| format!("提交 {name} 失败：{e}"))?;
+        if !content.trim().is_empty() {
+            crate::fsutil::write_atomic(&target, content.as_bytes())
+                .map_err(|e| format!("写入 {name} 失败：{e}"))?;
         }
     }
+    let cfg = bundle_merged_cfg(bundle, local);
+    config::save_config(&cfg).map_err(|e| format!("保存配置失败：{e}"))?;
     crate::assoc::reload();
     let _ = hotwords::load_user();
     Ok(())
@@ -261,23 +292,12 @@ mod tests {
         assert!(open_with_for_test("pass", &bad).is_err());
         // 篡改 salt（AAD）也必须失败
         let mut bad_hdr = sealed.clone();
-        bad_hdr[MAGIC.len()] ^= 1;
+        bad_hdr[MAGIC.len() + ITERS_LEN] ^= 1;
         assert!(open_with_for_test("pass", &bad_hdr).is_err());
     }
 
     fn open_with_for_test(password: &str, data: &[u8]) -> Result<(Vec<u8>, u32), String> {
-        // 与 open_with 相同，但用较小迭代数以便测试快速完成。
-        let salt: [u8; SALT_LEN] = data[MAGIC.len()..MAGIC.len() + SALT_LEN].try_into().unwrap();
-        let nonce: [u8; NONCE_LEN] = data[MAGIC.len() + SALT_LEN..MAGIC.len() + SALT_LEN + NONCE_LEN]
-            .try_into()
-            .unwrap();
-        let header = &data[..MAGIC.len() + SALT_LEN + NONCE_LEN];
-        let key = pbkdf2_sha256(password.as_bytes(), &salt, 1000);
-        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
-        let pt = cipher
-            .decrypt(Nonce::from_slice(&nonce), Payload { msg: &data[MAGIC.len() + SALT_LEN + NONCE_LEN..], aad: header })
-            .map_err(|_| "bad".to_string())?;
-        Ok((pt, 1000))
+        open_with(password, data)
     }
 
     #[test]

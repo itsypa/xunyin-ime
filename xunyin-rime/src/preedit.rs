@@ -63,21 +63,31 @@ pub fn format(text: &str, caret_byte: usize, sep: &str) -> (String, usize) {
 /// 返回新的显示光标位置。判据：光标左侧紧邻分隔符的位置不算停靠点
 /// （分隔符归到左侧音节，"ni'|hao" 不是停靠位，每个字母仍各有停靠点）。
 pub fn move_caret(display: &str, sep: &str, caret: usize, left: bool) -> usize {
-    let bytes = display.as_bytes();
-    let len = bytes.len();
-    let is_sep = |i: usize| !sep.is_empty() && bytes[i..].starts_with(sep.as_bytes());
+    let len = display.len();
+    let mut bounds: Vec<usize> = display.char_indices().map(|(i, _)| i).collect();
+    if bounds.last().copied() != Some(len) {
+        bounds.push(len);
+    }
+    let is_sep = |i: usize| !sep.is_empty() && display.get(i..).map(|s| s.starts_with(sep)).unwrap_or(false);
     let valid = |p: usize| p == 0 || p >= len || !is_sep(p - 1);
-    let mut p = caret.min(len);
+    // 只允许停靠/移动在 UTF-8 字符边界上，避免切分中文、emoji 或分隔符
+    let mut idx = match bounds.binary_search(&caret.min(len)) {
+        Ok(i) => i,
+        Err(i) => i.saturating_sub(1),
+    };
+    let mut p = bounds[idx];
     if left {
-        while p > 0 {
-            p -= 1;
+        while idx > 0 {
+            idx -= 1;
+            p = bounds[idx];
             if valid(p) {
                 break;
             }
         }
     } else {
-        while p < len {
-            p += 1;
+        while idx + 1 < bounds.len() {
+            idx += 1;
+            p = bounds[idx];
             if valid(p) {
                 break;
             }

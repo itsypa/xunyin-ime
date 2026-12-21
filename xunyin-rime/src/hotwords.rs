@@ -148,9 +148,7 @@ pub fn write_user(entries: &[Entry]) -> std::io::Result<()> {
             scene
         ));
     }
-    let tmp = path.with_extension("txt.tmp");
-    fs::write(&tmp, out)?;
-    fs::rename(&tmp, &path)?;
+    crate::fsutil::write_atomic(&path, out.as_bytes())?;
     if let Ok(mut guard) = cache().lock() {
         *guard = None;
     }

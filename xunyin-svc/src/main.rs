@@ -15,7 +15,9 @@ mod logic;
 use logic::Logic;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, ERROR_PIPE_CONNECTED};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, HANDLE, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED,
+};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -27,9 +29,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 
 /// 服务构建标记：**改这里 + 重编服务 exe，运行中的 DLL 就会自动换用新服务**
 /// （DLL 靠 exe 指纹变化触发重启）。协议兼容时"服务比 DLL 新"也能直接用，
@@ -122,7 +124,32 @@ fn touch() {
 /// 每颗键都"读文件 + 写文件"太浪费，改成内存里攒着、定期写。
 static STATS: std::sync::Mutex<Option<xunyin_rime::stats::Stats>> = std::sync::Mutex::new(None);
 static STATS_SAVED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STATS_STAMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STATS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const STATS_FLUSH_MS: u64 = 5_000;
+
+/// 统计文件当前修改时间（纳秒）；文件被外部清零/改写时用来放弃内存缓存。
+fn stats_file_stamp() -> u64 {
+    std::fs::metadata(xunyin_rime::stats::path())
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// 把内存里尚未落盘的统计写掉（定时器、空闲退出与正常退出时调用）。
+pub(crate) fn flush_stats() {
+    if !STATS_DIRTY.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let g = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = g.as_ref() {
+        xunyin_rime::stats::save(s);
+        STATS_STAMP.store(stats_file_stamp(), Ordering::Relaxed);
+        STATS_SAVED_AT.store(now_ms(), Ordering::Relaxed);
+    }
+}
 
 /// 记一次上屏（`chars` = 上屏了几个字）。
 fn note_commit(chars: usize) {
@@ -134,11 +161,20 @@ fn note_commit(chars: usize) {
         return;
     }
     let mut g = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    // 设置中心“清空统计”会重置文件；下一笔输入前重新从磁盘读数，不能让内存旧值写回去。
+    let stamp = stats_file_stamp();
+    if STATS_STAMP.load(Ordering::Relaxed) != stamp {
+        *g = Some(xunyin_rime::stats::load());
+        STATS_STAMP.store(stamp, Ordering::Relaxed);
+    }
     let s = g.get_or_insert_with(xunyin_rime::stats::load);
     let now = now_ms();
     s.apply(chars as u64, &xunyin_rime::stats::today(), now);
+    STATS_DIRTY.store(true, Ordering::Relaxed);
     if now.saturating_sub(STATS_SAVED_AT.load(Ordering::Relaxed)) >= STATS_FLUSH_MS {
         xunyin_rime::stats::save(s);
+        STATS_DIRTY.store(false, Ordering::Relaxed);
+        STATS_STAMP.store(stats_file_stamp(), Ordering::Relaxed);
         STATS_SAVED_AT.store(now, Ordering::Relaxed);
     }
 }
@@ -515,21 +551,16 @@ fn main() {
     //     表现是"刚学会的词时灵时不灵"；
     //   * 热更新换代（DLL 杀旧实例 + 拉新实例）在多个宿主进程同时触发时会短暂竞态，
     //     实测真的并起过两个。
-    // 用 CreateFile 探测即可：能打开就说明有实例在监听，不用走协议。
-    if let Ok(h) = unsafe {
-        windows::Win32::Storage::FileSystem::CreateFileW(
-            windows::core::PCWSTR(name.as_ptr()),
-            windows::Win32::Storage::FileSystem::FILE_GENERIC_READ.0
-                | windows::Win32::Storage::FileSystem::FILE_GENERIC_WRITE.0,
-            windows::Win32::Storage::FileSystem::FILE_SHARE_READ
-                | windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
-            None,
-            windows::Win32::Storage::FileSystem::OPEN_EXISTING,
-            windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
-    } {
-        let _ = unsafe { CloseHandle(h) };
+    // 用命名互斥体做原子单实例保护：CreateFile 探测与随后 CreateNamedPipe 之间
+    // 存在 TOCTOU 窗口，两个进程同时启动时可能都探测成功、随后各建一条同名管道。
+    // 互斥体名由管道名派生，测试用 XUNYIN_SVC_PIPE 隔离实例时互不干扰。
+    let mutex_key: String = pipe
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let mutex_name = wide(&format!("Local\\xunyin-ime-svc-mutex-{mutex_key}"));
+    let _instance_mutex = unsafe { CreateMutexW(None, false, windows_core::PCWSTR(mutex_name.as_ptr())) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         log("已有服务在运行，本进程退出（避免两个引擎抢同一份用户词库）");
         return;
     }
@@ -566,6 +597,11 @@ fn main() {
         None => log("取当前用户 SID 失败，回退默认管道权限"),
     }
     touch();
+    // 统计脏数据定时落盘：只在有按键时才检查节流会丢掉最后一笔输入。
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        flush_stats();
+    });
     // 空闲退出：没有客户端且长时间没活动就退出，避免常年挂着一个没用的进程
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(10));
@@ -573,6 +609,7 @@ fn main() {
             && now_ms().saturating_sub(LAST_ACTIVITY.load(Ordering::Relaxed)) > IDLE_EXIT_MS
         {
             log("空闲超时，退出（宿主需要时会重新拉起）");
+            flush_stats();
             std::process::exit(0);
         }
     });
@@ -583,7 +620,7 @@ fn main() {
                 windows_core::PCWSTR(name.as_ptr()),
                 open,
                 mode,
-                PIPE_UNLIMITED_INSTANCES,
+                16,
                 64 * 1024,
                 64 * 1024,
                 0,

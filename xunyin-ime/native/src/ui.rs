@@ -617,8 +617,14 @@ struct App {
     task_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 1=下载词库 2=部署词库 3=回滚词库（决定完成后做什么）
     task_kind: u8,
+    /// 部分后台任务需要的参数（如恢复备份时的源目录）
+    task_arg: Option<std::path::PathBuf>,
     page: usize,
     scroll: i32,
+    /// 高精度触摸板滚轮的小数滚量累积（Windows 每次可能只给 1..119 的 delta）
+    wheel_rem: i32,
+    /// 内容区裁剪矩形（画在内容区外、滚出视野的控件命中测试时直接丢弃）
+    content_clip: RECT,
     /// 侧栏自己的滚动偏移（页面很多、窗口较矮时用滚轮滚动导航）
     nav_scroll: i32,
     nav_max: i32,
@@ -995,6 +1001,9 @@ impl App {
             task: std::sync::Arc::new(std::sync::Mutex::new(None)),
             task_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             task_kind: 0,
+            task_arg: None,
+            wheel_rem: 0,
+            content_clip: RECT::default(),
             combo_open: None,
             dpi: 96,
             theme,
@@ -1111,7 +1120,27 @@ impl App {
         self.hits
             .iter()
             .rev()
-            .find(|h| x >= h.rect.left && x < h.rect.right && y >= h.rect.top && y < h.rect.bottom)
+            .find(|h| {
+                if !(x >= h.rect.left && x < h.rect.right && y >= h.rect.top && y < h.rect.bottom) {
+                    return false;
+                }
+                // 页面内容的命中区必须位于内容裁剪矩形内，否则滚动后滚出视野的
+                // 控件仍会吃掉顶部区域/标题栏的点击。侧栏导航与下拉弹层不受此限制。
+                let exempt = matches!(
+                    h.id,
+                    Id::Nav(_)
+                        | Id::NavGroup(_)
+                        | Id::ComboItem(_)
+                        | Id::ScrollBar
+                );
+                if exempt {
+                    return true;
+                }
+                self.content_clip.left <= x
+                    && x < self.content_clip.right
+                    && self.content_clip.top <= y
+                    && y < self.content_clip.bottom
+            })
             .map(|h| h.id)
     }
 
@@ -2388,8 +2417,13 @@ impl App {
         }
     }
 
-    /// 上游词库更新：下载/部署/回滚都放后台线程做（40MB 下载不能让界面卡住）。
-    /// kind: 1=下载到暂存 2=部署 3=回滚
+    /// 后台任务：词库更新、云端热词、加密同步、检查/安装更新都放后台线程做，
+    /// 网络请求、PBKDF2 和几十 MB 的下载都不能让界面卡住。
+    /// kind: 1=下载词库到暂存 2=部署词库 3=回滚词库 4=更新上游词库
+    ///       5=拉取云端热词 6=上传加密同步 7=拉取加密同步 8=检查更新 9=下载并启动安装包
+    ///       10=备份用户词库 11=恢复用户词库（源目录在 task_arg）
+    ///       12=导出配置 13=导入配置（源文件在 task_arg） 14=导出诊断包
+    ///       15=导出皮肤包 16=导入皮肤包（源文件在 task_arg） 17=恢复默认设置
     fn spawn_dict_task(&mut self, kind: u8) {
         use std::sync::atomic::Ordering;
         if self.task_running.load(Ordering::SeqCst) {
@@ -2398,8 +2432,11 @@ impl App {
         }
         let shared = self.core.shared_data_dir.clone();
         let user = self.core.user_data_dir.clone();
+        let core = self.core.clone();
+        let pass = self.sync_pass.clone();
         let slot = self.task.clone();
         let flag = self.task_running.clone();
+        let arg = self.task_arg.take();
         let hwnd_raw = self.hwnd.0 as isize;
         if let Ok(mut g) = self.task.lock() {
             *g = None;
@@ -2408,7 +2445,40 @@ impl App {
         self.task_kind = kind;
         std::thread::spawn(move || {
             let r = match kind {
+                5 => xunyin_rime::cloud::pull_hotwords(),
+                6 => xunyin_rime::sync::push(&pass),
+                7 => xunyin_rime::sync::pull(&pass),
+                8 => core.check_update(),
+                9 => core.download_and_install(),
                 4 => crate::core::update_dict_now(&shared, &user),
+                10 => core.backup_user_dict().map(|p| format!("已备份到：{}", p.display())),
+                11 => match arg {
+                    Some(src) => core.restore_user_dict(&src),
+                    None => Err("没有选择要恢复的备份".to_string()),
+                },
+                12 => core
+                    .export_config()
+                    .map(|p| format!("配置已导出：{}", p.display())),
+                13 => match arg {
+                    Some(src) => core
+                        .import_config(&src)
+                        .map(|_| "配置已导入（输入法会自动重载）".to_string()),
+                    None => Err("没有选择要导入的配置文件".to_string()),
+                },
+                14 => core
+                    .export_diag()
+                    .map(|p| format!("诊断包已导出：{}", p.display())),
+                15 => core
+                    .export_skin_pack()
+                    .map(|p| format!("皮肤包已导出：{}", p.display())),
+                16 => match arg {
+                    Some(src) => core.import_skin_pack(&src),
+                    None => Err("没有选择要导入的皮肤包".to_string()),
+                },
+                17 => {
+                    core.reset_config();
+                    Ok("已恢复默认设置（正在重建索引）".to_string())
+                }
                 _ => crate::core::rollback_dict_update(&user),
             };
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
@@ -2424,6 +2494,19 @@ impl App {
         }
         self.toast(match kind {
             4 => "正在检查并更新词库（需要时会下载约 40MB）…",
+            5 => "正在拉取云端热词…",
+            6 => "正在上传加密同步…",
+            7 => "正在拉取加密同步…",
+            8 => "正在检查更新…",
+            9 => "正在下载更新安装包…",
+            10 => "正在备份当前词库…",
+            11 => "正在恢复词库备份…",
+            12 => "正在导出配置…",
+            13 => "正在导入配置…",
+            14 => "正在导出诊断包…",
+            15 => "正在导出皮肤包…",
+            16 => "正在导入皮肤包…",
+            17 => "正在恢复默认设置…",
             _ => "正在回滚词库…",
         });
     }
@@ -2448,16 +2531,65 @@ impl App {
             let kind = self.task_kind;
             self.task_kind = 0;
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_TASK) };
+            let err_prefix = match kind {
+                5 => "拉取热词失败：",
+                6 => "上传同步失败：",
+                7 => "拉取同步失败：",
+                8 => "检查更新失败：",
+                9 => "更新失败：",
+                10 => "备份失败：",
+                11 => "恢复失败：",
+                12 => "导出失败：",
+                13 => "导入失败：",
+                14 => "导出失败：",
+                15 => "导出失败：",
+                16 => "导入失败：",
+                17 => "恢复失败：",
+                _ => "失败：",
+            };
             match r {
                 Ok(msg) => {
+                    if kind == 6 || kind == 7 {
+                        self.sync_pass.clear();
+                    }
+                    if kind == 7 {
+                        let fresh = self.core.load_config();
+                        self.adopt_config(fresh);
+                        self.watch_stamp = self.watch_fingerprint();
+                        self.hot_reload_pending = false;
+                        self.phrase_rows = xunyin_rime::phrases::read_rows();
+                        self.stats = self.core.dict_stats();
+                        self.skins = self.core.skin_assets();
+                    }
+                    if kind == 10 || kind == 11 {
+                        self.backups = self.core.list_backups();
+                        if kind == 11 {
+                            self.stats = self.core.dict_stats();
+                        }
+                    }
+                    if kind == 13 || kind == 17 {
+                        let fresh = self.core.load_config();
+                        self.adopt_config(fresh);
+                        self.watch_stamp = self.watch_fingerprint();
+                        self.hot_reload_pending = false;
+                        if kind == 13 {
+                            self.sync_pass.clear();
+                            self.phrase_rows = xunyin_rime::phrases::read_rows();
+                        }
+                        self.stats = self.core.dict_stats();
+                        self.skins = self.core.skin_assets();
+                    }
+                    if kind == 16 {
+                        self.skins = self.core.skin_assets();
+                    }
                     self.toast(&msg);
                     // 部署/回滚之后要重建索引并刷新统计
-                    if kind == 2 || kind == 3 {
+                    if kind == 2 || kind == 3 || kind == 4 {
                         self.core.redeploy();
                         self.stats = self.core.dict_stats();
                     }
                 }
-                Err(e) => self.toast(&format!("失败：{e}")),
+                Err(e) => self.toast(&format!("{err_prefix}{e}")),
             }
             self.dict_state = self.core.dict_update_state();
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
@@ -2735,40 +2867,19 @@ impl App {
             Id::CloudPull => {
                 self.cfg.cloud.hotwords_url = self.cloud_url.trim().to_string();
                 self.save_now();
-                match xunyin_rime::cloud::pull_hotwords() {
-                    Ok(msg) => self.toast(&msg),
-                    Err(e) => self.toast(&format!("拉取热词失败：{e}")),
-                }
+                self.spawn_dict_task(5);
             }
             Id::SyncPush => {
                 self.cfg.sync.dir = self.sync_dir.trim().to_string();
                 self.cfg.sync.device_name = self.sync_device.trim().to_string();
                 self.save_now();
-                let pass = self.sync_pass.clone();
-                match xunyin_rime::sync::push(&pass) {
-                    Ok(msg) => {
-                        self.sync_pass.clear();
-                        self.toast(&msg);
-                    }
-                    Err(e) => self.toast(&format!("上传同步失败：{e}")),
-                }
+                self.spawn_dict_task(6);
             }
             Id::SyncPull => {
                 self.cfg.sync.dir = self.sync_dir.trim().to_string();
                 self.cfg.sync.device_name = self.sync_device.trim().to_string();
                 self.save_now();
-                let pass = self.sync_pass.clone();
-                match xunyin_rime::sync::pull(&pass) {
-                    Ok(msg) => {
-                        self.sync_pass.clear();
-                        let fresh = self.core.load_config();
-                        self.adopt_config(fresh);
-                        self.watch_stamp = self.watch_fingerprint();
-                        self.hot_reload_pending = false;
-                        self.toast(&msg);
-                    }
-                    Err(e) => self.toast(&format!("拉取同步失败：{e}")),
-                }
+                self.spawn_dict_task(7);
             }
             Id::PhraseRow(vi) => {
                 // vi 是"当前显示表"里的下标，换算回 phrase_rows 的下标
@@ -2959,32 +3070,15 @@ impl App {
                 }
                 Err(e) => self.toast(&format!("清空失败：{e}")),
             },
-            Id::DiagExport => match self.core.export_diag() {
-                Ok(p) => self.toast(&format!("诊断包已导出：{}", p.display())),
-                Err(e) => self.toast(&format!("导出失败：{e}")),
-            },
-            Id::ConfigExport => match self.core.export_config() {
-                Ok(p) => self.toast(&format!("配置已导出：{}", p.display())),
-                Err(e) => self.toast(&format!("导出失败：{e}")),
-            },
+            Id::DiagExport => self.spawn_dict_task(14),
+            Id::ConfigExport => self.spawn_dict_task(12),
             Id::ConfigImport => {
                 if let Some(path) = pick_file(self.hwnd, &[("配置文件", "*.json"), ("所有文件", "*.*")], "json") {
-                    match self.core.import_config(&path) {
-                        Ok(cfg) => {
-                            self.cfg = cfg;
-                            self.saved = self.cfg.clone();
-                            self.theme = theme_from(&self.cfg, self.theme.dark);
-                            self.stats = self.core.dict_stats();
-                            self.toast("配置已导入（输入法会自动重载）");
-                        }
-                        Err(e) => self.toast(&format!("导入失败：{e}")),
-                    }
+                    self.task_arg = Some(path);
+                    self.spawn_dict_task(13);
                 }
             }
-            Id::UpdateCheck => match self.core.check_update() {
-                Ok(msg) => self.toast(&msg),
-                Err(e) => self.toast(&format!("检查更新失败：{e}")),
-            },
+            Id::UpdateCheck => self.spawn_dict_task(8),
             Id::SkinRestore => match self.core.restore_builtin_skin() {
                 Ok(msg) => {
                     // 皮肤中心的缩略图/来源标记要跟着回到「内置」
@@ -2993,19 +3087,11 @@ impl App {
                 }
                 Err(e) => self.toast(&format!("恢复失败：{e}")),
             },
-            Id::SkinPackExport => match self.core.export_skin_pack() {
-                Ok(p) => self.toast(&format!("皮肤包已导出：{}", p.display())),
-                Err(e) => self.toast(&format!("导出失败：{e}")),
-            },
+            Id::SkinPackExport => self.spawn_dict_task(15),
             Id::SkinPackImport => {
                 if let Some(path) = pick_file(self.hwnd, &[("皮肤包", "*.zip"), ("所有文件", "*.*")], "zip") {
-                    match self.core.import_skin_pack(&path) {
-                        Ok(msg) => {
-                            self.skins = self.core.skin_assets();
-                            self.toast(&msg);
-                        }
-                        Err(e) => self.toast(&format!("导入失败：{e}")),
-                    }
+                    self.task_arg = Some(path);
+                    self.spawn_dict_task(16);
                 }
             }
             Id::SkinItem(i) => {
@@ -3045,27 +3131,16 @@ impl App {
                     Err(e) => self.toast(&format!("应用失败：{e}")),
                 }
             }
-            Id::UpdateInstall => match self.core.download_and_install() {
-                Ok(msg) => self.toast(&msg),
-                Err(e) => self.toast(&format!("更新失败：{e}")),
-            },
+            Id::UpdateInstall => self.spawn_dict_task(9),
             Id::DictRollback => self.spawn_dict_task(3),
             Id::DictUpdateOne => self.spawn_dict_task(4),
-            Id::BackupNow => match self.core.backup_user_dict() {
-                Ok(p) => {
-                    self.backups = self.core.list_backups();
-                    self.toast(&format!("已备份到：{}", p.display()));
-                }
-                Err(e) => self.toast(&format!("备份失败：{e}")),
-            },
+            Id::BackupNow => self.spawn_dict_task(10),
             Id::BackupRow(i) => self.backup_sel = i,
             Id::Restore => {
                 let backups = self.core.list_backups();
                 if let Some(src) = backups.get(self.backup_sel).cloned() {
-                    match self.core.restore_user_dict(&src) {
-                        Ok(m) => self.toast(&m),
-                        Err(e) => self.toast(&format!("恢复失败：{e}")),
-                    }
+                    self.task_arg = Some(src);
+                    self.spawn_dict_task(11);
                 } else {
                     self.toast("还没有可恢复的备份");
                 }
@@ -3118,15 +3193,7 @@ impl App {
                     self.toast("引擎未就绪，无法重建索引（重开设置中心再试一次）");
                 }
             }
-            Id::ResetAll => {
-                self.cfg = self.core.reset_config();
-                self.saved = self.cfg.clone();
-                self.cloud_url = self.cfg.cloud.hotwords_url.clone();
-                self.sync_dir = self.cfg.sync.dir.clone();
-                self.sync_device = self.cfg.sync.device_name.clone();
-                self.theme = theme_from(&self.cfg, self.theme.dark);
-                self.toast("已恢复默认设置（正在重建索引）");
-            }
+            Id::ResetAll => self.spawn_dict_task(17),
             Id::Update => unsafe {
                 let url = wide("https://github.com/itsypa/xunyin-ime/releases/latest");
                 let op = wide("open");
@@ -3577,7 +3644,12 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             WM_MOUSEWHEEL => {
                 if let Some(app) = main_of(hwnd) {
-                    let delta = (((wparam.0 >> 16) & 0xFFFF) as i16 as i32) / 120;
+                    // 高精度触摸板/精密鼠标的滚动 delta 常小于 120，直接 /120 会全部为 0。
+                    // 累积余量，攒够一格才滚动，反向滚动也由余量自然抵消。
+                    let raw = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    app.wheel_rem += raw;
+                    let delta = app.wheel_rem / 120;
+                    app.wheel_rem %= 120;
                     // WM_MOUSEWHEEL 的 lParam 是屏幕坐标；指针在侧栏时滚导航，在内容区时滚页面
                     let mut pt = POINT {
                         x: (lparam.0 & 0xFFFF) as i16 as i32,
@@ -3724,9 +3796,39 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 LRESULT(0)
             }
             WM_DPICHANGED => {
+                // Win32 通过 lParam 传来建议的新窗口矩形：直接用建议缩放并钳到
+                // 目标显示器工作区，跨不同缩放比例的显示器拖动时才不会溢出。
+                let suggested = if lparam.0 != 0 {
+                    Some(*(lparam.0 as *const RECT))
+                } else {
+                    None
+                };
                 if let Some(app) = main_of(hwnd) {
-                    app.dpi = GetDpiForWindow(hwnd).max(96);
+                    let new_dpi = (wparam.0 as u32 & 0xFFFF).max(96);
+                    app.dpi = new_dpi;
                     app.rebuild_fonts();
+                    app.hits.clear();
+                }
+                if let Some(sr) = suggested {
+                    let (mut x, mut y, mut ww, mut wh) =
+                        (sr.left, sr.top, sr.right - sr.left, sr.bottom - sr.top);
+                    unsafe {
+                        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                        let mut mi = MONITORINFO {
+                            cbSize: size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                            let work = mi.rcWork;
+                            let work_w = (work.right - work.left).max(320);
+                            let work_h = (work.bottom - work.top).max(240);
+                            ww = ww.clamp(1, work_w);
+                            wh = wh.clamp(1, work_h);
+                            x = x.clamp(work.left, work.right - ww);
+                            y = y.clamp(work.top, work.bottom - wh);
+                        }
+                    }
+                    let _ = SetWindowPos(hwnd, None, x, y, ww, wh, SWP_NOZORDER);
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
@@ -3734,8 +3836,24 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             WM_GETMINMAXINFO => {
                 let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
                 let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-                mmi.ptMinTrackSize.x = 940 * dpi / 96;
-                mmi.ptMinTrackSize.y = 620 * dpi / 96;
+                let mut work_w = 0;
+                let mut work_h = 0;
+                unsafe {
+                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        work_w = mi.rcWork.right - mi.rcWork.left;
+                        work_h = mi.rcWork.bottom - mi.rcWork.top;
+                    }
+                }
+                // 最小尺寸不能超过当前显示器工作区，否则小屏/高 DPI 下窗口无法缩小
+                let min_w = (940 * dpi / 96).min(if work_w > 0 { work_w } else { i32::MAX });
+                let min_h = (620 * dpi / 96).min(if work_h > 0 { work_h } else { i32::MAX });
+                mmi.ptMinTrackSize.x = min_w.max(320);
+                mmi.ptMinTrackSize.y = min_h.max(240);
                 LRESULT(0)
             }
             WM_SETCURSOR => {
@@ -3745,7 +3863,23 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 LRESULT(1)
             }
             WM_CLOSE => {
+                // 关闭前把 400ms 防抖内的未保存修改落盘，避免“自动保存”在快速关闭时丢失
+                if let Some(app) = main_of(hwnd) {
+                    if app.cfg != app.saved {
+                        app.save_now();
+                    }
+                }
                 let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    if let Some(app) = main_of(hwnd) {
+                        if app.cfg != app.saved {
+                            app.save_now();
+                        }
+                    }
+                }
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -3772,6 +3906,25 @@ pub fn run() {
     unsafe {
         let cls = wide("Xunyin.Settings.Instance");
         let _ = CreateMutexW(None, false, PCWSTR(cls.as_ptr()));
+        // 单实例：若已有实例持有互斥体，等它把主窗口显示出来再激活。
+        // 以互斥体为准而不是只看 FindWindow，避免启动瞬间两个进程都找不到窗口
+        // 而同时创建主界面、并发写配置文件。
+        if windows::Win32::Foundation::GetLastError()
+            == windows::Win32::Foundation::ERROR_ALREADY_EXISTS
+        {
+            let main_cls = wide("Xunyin.Settings.SelfDrawn");
+            for _ in 0..20 {
+                if let Ok(existing) = FindWindowW(PCWSTR(main_cls.as_ptr()), PCWSTR::null()) {
+                    if !existing.0.is_null() {
+                        let _ = ShowWindow(existing, SW_RESTORE);
+                        let _ = SetForegroundWindow(existing);
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            return;
+        }
         let main_cls = wide("Xunyin.Settings.SelfDrawn");
         if let Ok(existing) = FindWindowW(PCWSTR(main_cls.as_ptr()), PCWSTR::null()) {
             if !existing.0.is_null() {
@@ -3821,12 +3974,34 @@ pub fn run() {
         // 150% 缩放下只有 680×467 逻辑像素，比最小尺寸还小，一打开就挤成一团。
         {
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            let sw = GetSystemMetrics(SM_CXSCREEN).max(640);
-            let sh = GetSystemMetrics(SM_CYSCREEN).max(480);
-            let ww = (1080 * dpi / 96).min(sw - 24).max(760 * dpi / 96);
-            let wh = (800 * dpi / 96).min(sh - 80).max(560 * dpi / 96);
-            let wx = ((sw - ww) / 2).max(0);
-            let wy = ((sh - wh) / 2).max(0);
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let (ml, mt, mw, mh) = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                (
+                    mi.rcWork.left,
+                    mi.rcWork.top,
+                    (mi.rcWork.right - mi.rcWork.left).max(320),
+                    (mi.rcWork.bottom - mi.rcWork.top).max(240),
+                )
+            } else {
+                (
+                    0,
+                    0,
+                    GetSystemMetrics(SM_CXSCREEN).max(320),
+                    GetSystemMetrics(SM_CYSCREEN).max(240),
+                )
+            };
+            let sw = (mw - 24).max(320);
+            let sh = (mh - 48).max(240);
+            let min_w = (760 * dpi / 96).min(sw);
+            let min_h = (560 * dpi / 96).min(sh);
+            let ww = (1080 * dpi / 96).clamp(min_w, sw);
+            let wh = (800 * dpi / 96).clamp(min_h, sh);
+            let wx = ml + ((mw - ww) / 2).max(0);
+            let wy = mt + ((mh - wh) / 2).max(0);
             let _ = SetWindowPos(hwnd, None, wx, wy, ww, wh, SWP_NOZORDER);
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -4107,6 +4282,7 @@ fn paint(app: &mut App) {
             app.s(CONTENT_PAD_X),
         );
         let cy0 = app.s(24);
+        app.content_clip = RECT { left: side_w, top: cy0, right: w, bottom: h };
         let clip = CreateRectRgn(side_w, cy0, w, h);
         let _ = SelectClipRgn(mem, Some(clip));
         let used = match app.page {

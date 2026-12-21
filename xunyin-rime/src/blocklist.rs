@@ -64,15 +64,7 @@ pub fn save() -> bool {
         }
         v.join("\n")
     });
-    let p = path();
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let tmp = p.with_extension("tmp");
-    if std::fs::write(&tmp, text).is_err() {
-        return false;
-    }
-    std::fs::rename(&tmp, &p).is_ok()
+    crate::fsutil::write_atomic(&path(), text.as_bytes()).is_ok()
 }
 
 /// 清空（清空用户词库时一起调用）。

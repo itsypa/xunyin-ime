@@ -126,7 +126,10 @@ pub fn vk_to_punct(vk: u32, shift: bool) -> Option<char> {
 /// 字符键（字母/数字/标点）请用 [char_keycode]。
 pub fn rime_keycode(vk: u32) -> i32 {
     match vk {
+        0x20 => 0x20,                              // Space
+        0x30..=0x39 => vk as i32,                  // 主键盘数字 0-9
         0x60..=0x69 => (vk - 0x60 + 0x30) as i32, // Numpad 0-9 → '0'-'9'
+        0x70..=0x7B => 0xFFBE + (vk - 0x70) as i32, // F1-F12 → XK_F1..XK_F12
         0x08 => 0xFF08,                            // Backspace
         0x09 => 0xFF09,                            // Tab
         0x0D => 0xFF0D,                            // Enter / Return
@@ -141,7 +144,8 @@ pub fn rime_keycode(vk: u32) -> i32 {
         0x28 => 0xFF54,                            // Down
         0x21 => 0xFF55,                            // PageUp
         0x22 => 0xFF56,                            // PageDown
-        _ => vk as i32,
+        // 修饰键、未知/未映射键不能把 VK 值原样当字符送进 Rime
+        _ => 0,
     }
 }
 
@@ -164,7 +168,7 @@ pub fn char_keycode(vk: u32, shift: bool) -> i32 {
 
 /// 是否为 Shift 键（左/右）。
 pub fn is_shift_key(vk: u32) -> bool {
-    vk == 0x10
+    matches!(vk, 0x10 | 0xA0 | 0xA1)
 }
 
 /// 该键是否为「候选/翻页/编辑」类功能键。
@@ -235,6 +239,15 @@ mod tests {
         assert_eq!(rime_keycode(0x28), 0xFF54); // Down
         assert_eq!(rime_keycode(0x21), 0xFF55); // PageUp
         assert_eq!(rime_keycode(0x22), 0xFF56); // PageDown
+        assert_eq!(rime_keycode(0x70), 0xFFBE); // F1
+        assert_eq!(rime_keycode(0x7B), 0xFFC9); // F12
+        assert_eq!(rime_keycode(0x41), 0); // 字母不直接走非字符键映射
+        assert_eq!(rime_keycode(0xA0), 0); // 左 Shift 不送进 Rime
+        assert_eq!(char_keycode(0x20, false), 0x20);
+        assert!(is_shift_key(0x10));
+        assert!(is_shift_key(0xA0));
+        assert!(is_shift_key(0xA1));
+        assert!(!is_shift_key(0xA2));
     }
 
     #[test]

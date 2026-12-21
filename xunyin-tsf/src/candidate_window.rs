@@ -786,8 +786,8 @@ impl CandidateWindow {
             GetClientRect(self.hwnd, &mut rc);
             let mem = CreateCompatibleDC(Some(hdc));
             let bmp = CreateCompatibleBitmap(hdc, rc.right - rc.left, rc.bottom - rc.top);
-            SelectObject(mem, HGDIOBJ(bmp.0));
-            SelectObject(mem, HGDIOBJ(self.font.0));
+            let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
+            let old_font = SelectObject(mem, HGDIOBJ(self.font.0));
 
             let c = cfg().appearance;
             let radius = c.corner_radius.clamp(0, 24) as i32;
@@ -946,6 +946,10 @@ impl CandidateWindow {
                 0,
                 SRCCOPY,
             );
+            // 位图/字体仍被 DC 选中时 DeleteObject 会失败并泄漏 GDI 句柄，
+            // 每次重绘（每次按键）都漏一个位图，长时间使用会耗尽 GDI 句柄。
+            SelectObject(mem, old_font);
+            SelectObject(mem, old_bmp);
             DeleteObject(HGDIOBJ(bmp.0));
             DeleteDC(mem);
             EndPaint(self.hwnd, &ps);

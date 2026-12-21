@@ -12,6 +12,7 @@ pub mod assist;
 pub mod blocklist;
 pub mod cloud;
 pub mod config;
+pub mod fsutil;
 pub mod glyph;
 pub mod keycode;
 pub mod lunar;

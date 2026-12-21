@@ -102,20 +102,35 @@ const SYM_SETS: [&[&str]; 8] = [
 /// 注入一个 Unicode 字符（`VK_PACKET` 直上屏，不经输入法组合）。
 fn send_unicode(ch: char) {
     unsafe {
-        let mut inputs = [INPUT::default(); 2];
-        inputs[0].r#type = INPUT_KEYBOARD;
-        inputs[0].Anonymous = INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(0),
-                wScan: ch as u16,
-                dwFlags: KEYEVENTF_UNICODE,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        };
-        inputs[1] = inputs[0];
-        inputs[1].Anonymous.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-        SendInput(&inputs, size_of::<INPUT>() as i32);
+        // 非 BMP 字符（emoji 等）在 UTF-16 里是两个码元，必须逐码元下发，
+        // 直接 `ch as u16` 会截断成孤立的代理项导致无法上屏。
+        let mut utf16 = [0u16; 2];
+        let units: Vec<u16> = ch.encode_utf16(&mut utf16).to_vec();
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(units.len() * 2);
+        for unit in units {
+            let mut down = INPUT::default();
+            down.r#type = INPUT_KEYBOARD;
+            down.Anonymous = INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            };
+            let mut up = down;
+            up.Anonymous.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+            inputs.push(down);
+            inputs.push(up);
+        }
+        let sent = SendInput(&inputs, size_of::<INPUT>() as i32);
+        if sent as usize != inputs.len() {
+            crate::tsf_log!(
+                "[symbol] SendInput 注入失败：sent={sent}/{}（目标窗口可能以更高权限运行）",
+                inputs.len()
+            );
+        }
     }
 }
 
@@ -463,7 +478,7 @@ impl Panel {
             let (w, h) = (rc.right, rc.bottom);
             let mem = CreateCompatibleDC(Some(hdc));
             let bmp = CreateCompatibleBitmap(hdc, w, h);
-            SelectObject(mem, HGDIOBJ(bmp.0));
+            let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
             let s = self.scale;
             let px = |v: i32| ((v as f32) * s).round() as i32;
             let sr = |r: (i32, i32, i32, i32)| (px(r.0), px(r.1), px(r.2), px(r.3));
@@ -540,6 +555,7 @@ impl Panel {
             }
 
             BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
+            SelectObject(mem, old_bmp);
             DeleteObject(HGDIOBJ(bmp.0));
             DeleteDC(mem);
             EndPaint(self.hwnd, &ps);

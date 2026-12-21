@@ -169,26 +169,99 @@ fn ordered_ids(shared: &Path, user: &Path, found: &[SchemaInfo]) -> Vec<String> 
 
 /// 重写用户目录的 `default.custom.yaml`：每页候选数 + 收录全部已安装方案。
 ///
-/// 返回 Ok(true) 表示文件内容有变化。已有的方案顺序会保留，新发现的追加在后面。
+/// 只替换我们自己管理的 `menu/page_size`、`schema_list`（以及带标记的区块），
+/// 用户在该文件里写的其他 patch 键保留不动。返回 Ok(true) 表示文件内容有变化。
+/// 已有的方案顺序会保留，新发现的追加在后面。
 pub fn sync_default_patch(shared: &Path, user: &Path, page_size: u32) -> std::io::Result<bool> {
     let found = discover(shared, user);
     let ids = ordered_ids(shared, user, &found);
-    let mut content = String::from("patch:\n");
-    content.push_str(&format!("  menu/page_size: {}\n", page_size.clamp(1, 20)));
-    content.push_str("  schema_list:\n");
+    let mut managed = String::from("# >>> xunyin-managed\n");
+    managed.push_str(&format!("  menu/page_size: {}\n", page_size.clamp(1, 20)));
+    managed.push_str("  schema_list:\n");
     for id in &ids {
-        content.push_str(&format!("    - schema: {id}\n"));
+        managed.push_str(&format!("    - schema: {id}\n"));
     }
+    managed.push_str("# <<< xunyin-managed\n");
     let path = user.join("default.custom.yaml");
-    if std::fs::read_to_string(&path).map(|cur| cur == content).unwrap_or(false) {
+    let current = std::fs::read_to_string(&path).unwrap_or_default();
+    let base = strip_managed_keys(&current);
+    let content = insert_managed_block(&base, &managed);
+    if path.exists() && current == content {
         return Ok(false);
     }
     std::fs::create_dir_all(user)?;
-    // 先写临时文件再改名：避免 librime 部署线程读到半截文件
-    let tmp = user.join("default.custom.yaml.tmp");
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, &path)?;
+    crate::fsutil::write_atomic(&path, content.as_bytes())?;
     Ok(true)
+}
+
+/// 去掉旧版本整体生成的 `default.custom.yaml` 中由我们写入的两个键，保留其他键。
+fn strip_managed_keys(text: &str) -> String {
+    let mut out = String::new();
+    let mut inside_managed = false;
+    let mut in_schema_list = false;
+    for line in text.split_inclusive('\n') {
+        let no_nl = line.trim_end_matches(['\r', '\n']);
+        let trimmed = no_nl.trim();
+        if trimmed == "# >>> xunyin-managed" {
+            inside_managed = true;
+            continue;
+        }
+        if trimmed == "# <<< xunyin-managed" {
+            inside_managed = false;
+            continue;
+        }
+        if inside_managed {
+            continue;
+        }
+        let indent = no_nl.chars().take_while(|c| *c == ' ').count();
+        if indent == 2 && !in_schema_list {
+            if trimmed.starts_with("menu/page_size:") {
+                continue;
+            }
+            if trimmed.starts_with("schema_list:") {
+                in_schema_list = true;
+                continue;
+            }
+        }
+        if in_schema_list {
+            if indent > 2 || trimmed.is_empty() {
+                continue;
+            }
+            in_schema_list = false;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn insert_managed_block(base: &str, managed: &str) -> String {
+    let trimmed_end = base.trim_end();
+    let has_patch = base
+        .lines()
+        .any(|l| l.trim_end() == "patch:" && !l.starts_with(' '));
+    if !has_patch {
+        let mut out = String::new();
+        if !trimmed_end.is_empty() {
+            out.push_str(trimmed_end);
+            out.push('\n');
+        }
+        out.push_str("patch:\n");
+        out.push_str(managed);
+        return out;
+    }
+    let mut out = String::new();
+    let mut inserted = false;
+    for chunk in base.split_inclusive('\n') {
+        out.push_str(chunk);
+        if !inserted && chunk.trim_end_matches(['\r', '\n']) == "patch:" {
+            if !chunk.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(managed);
+            inserted = true;
+        }
+    }
+    out
 }
 
 #[cfg(test)]

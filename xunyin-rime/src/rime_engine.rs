@@ -241,37 +241,22 @@ impl RimeEngine {
             let wrote = buf.iter().rposition(|b| *b != 0xA5).map(|i| i + 1).unwrap_or(0);
             let data_size = (*ctx).data_size;
             let menu = &(*ctx).menu;
-            // 头文件里 commit_text_preview 在 72、select_labels 在 80；librime 多出的 4 字节
-            // 到底加在"结构体尾部"还是"菜单内部"，用这两个位置上的指针值判断：
-            // 位置对了才能读成合法字符串，位置错了会读到字节拼接出来的假指针。
+            // 只按原始字节展示偏移，不把布局未知的偏移强转成指针去解引用
+            // （ABI 若不一致，这些位置可能根本不是合法指针，解引用会直接崩溃）。
             let bytes = std::slice::from_raw_parts(buf.as_ptr(), 96);
             let q = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
-            let s_at = |o: usize| -> String {
-                let p = q(o) as *const c_char;
-                if p.is_null() {
-                    return "null".into();
-                }
-                let t = crate::rime_ffi::cstr_to_string(p);
-                if t.is_empty() {
-                    "空串".into()
-                } else {
-                    format!("{t:?}")
-                }
-            };
             let layout = format!(
-                "偏移@72={:#x}({:?}) @76={:#x} @80={:#x}({:?}) @84={:#x} @88={:#x}",
+                "原始字节@72={:#x} @76={:#x} @80={:#x} @84={:#x} @88={:#x}",
                 q(72),
-                s_at(72),
                 q(76),
                 q(80),
-                s_at(80),
                 q(84),
                 q(88),
             );
             // 候选数组（librime 分配）按我们的 RimeCandidate 步长读，验证元素布局
             let mut cands = String::new();
             if !menu.candidates.is_null() {
-                for i in 0..menu.num_candidates.min(3).max(0) as usize {
+                for i in 0..menu.num_candidates.min(3).max(0).min(64) as usize {
                     let c = &*menu.candidates.add(i);
                     cands.push_str(&format!(
                         "[{}={:?}/{:?}]",
@@ -637,7 +622,11 @@ impl RimeEngine {
         if let Some(f) = api.process_key {
             let mut consumed = false;
             for ch in input.chars() {
-                let keycode = ch as i32;
+                let keycode = if ch.is_ascii_uppercase() {
+                    ch.to_ascii_lowercase() as i32
+                } else {
+                    ch as i32
+                };
                 consumed = unsafe { f(id, keycode, 0) } != 0 || consumed;
             }
             return consumed;

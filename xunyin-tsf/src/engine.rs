@@ -16,6 +16,8 @@ static INIT_LOCK: Mutex<()> = Mutex::new(());
 static RELOAD_SEEN: Mutex<Option<String>> = Mutex::new(None);
 /// 同一个进程内同一时刻只跑一个重载线程。
 static RELOAD_RUNNING: AtomicBool = AtomicBool::new(false);
+/// 异步初始化是否已经启动（避免每次按键都重复 spawn 初始化线程）。
+static INIT_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// 获取已初始化的引擎（未初始化返回 None，不会触发初始化）。
 pub fn engine() -> Option<Arc<Mutex<RimeEngine>>> {
@@ -51,6 +53,24 @@ pub fn ensure_engine() -> Option<Arc<Mutex<RimeEngine>>> {
     // 创建即钉住模块，DllCanUnloadNow 从此回答 S_FALSE。
     crate::lifetime::pin_runtime("librime 引擎");
     Some(arc)
+}
+
+/// 不阻塞调用线程的引擎获取：
+/// 已就绪直接返回；未就绪时在后台线程初始化并返回 None（本次按键放行给应用，
+/// 初始化完成后下一次按键即可走本地回退逻辑）。用于服务暂时不可用时的兜底，
+/// 绝不让宿主进程因为本地部署而卡住几秒到几十秒。
+pub fn ensure_engine_async() -> Option<Arc<Mutex<RimeEngine>>> {
+    if let Some(arc) = engine().filter(|a| is_alive(a)) {
+        return Some(arc);
+    }
+    if !INIT_STARTED.swap(true, Ordering::SeqCst) {
+        crate::lifetime::pin_runtime("librime 本地兜底引擎");
+        std::thread::spawn(|| {
+            let _ = ensure_engine();
+            INIT_STARTED.store(false, Ordering::SeqCst);
+        });
+    }
+    None
 }
 
 fn is_alive(arc: &Arc<Mutex<RimeEngine>>) -> bool {
@@ -135,6 +155,9 @@ pub fn request_reload(action: &str) {
 ///
 /// 由状态栏定时器（前台时 400ms）与按键路径（每 3 秒）调用。
 pub fn poll_reload() -> bool {
+    if crate::svc::ready() {
+        return false;
+    }
     let raw = xunyin_rime::reload::read().unwrap_or_default();
     let mut seen = match RELOAD_SEEN.lock() {
         Ok(g) => g,
@@ -234,6 +257,10 @@ pub fn reload(with_deploy: bool) -> bool {
 
 /// 只在当前进程重建索引（发起方用），完成后通知其他进程重载引擎。
 pub fn deploy_here_then_notify_others() {
+    if crate::svc::ready() {
+        let _ = crate::svc::command("redeploy");
+        return;
+    }
     if RELOAD_RUNNING.swap(true, Ordering::SeqCst) {
         crate::tsf_log!("engine: 已有重载/部署在跑，忽略");
         return;

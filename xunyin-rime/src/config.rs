@@ -80,10 +80,24 @@ pub const FUZZY_OPTIONS: [(&str, &str, &[&str]); 9] = [
     ("sh_s", "sh / s", &["derive/^sh/s/"]),
     ("n_l", "n / l", &["derive/^n/l/", "derive/^l/n/"]),
     ("f_h", "f / h", &["derive/^f/h/", "derive/^h/f/"]),
-    ("r_l", "r / l", &["derive/^r/l/"]),
+    ("r_l", "r / l", &["derive/^r/l/", "derive/^l/r/"]),
     ("an_ang", "an / ang", &["derive/an$/ang/", "derive/ang$/an/"]),
     ("en_eng", "en / eng", &["derive/en$/eng/", "derive/eng$/en/"]),
     ("in_ing", "in / ing", &["derive/in$/ing/", "derive/ing$/in/"]),
+];
+
+/// 小鹤双拼方案里 `speller/algebra` 会先把全拼转成双拼键位，
+/// 末尾追加的全拼模糊规则匹配不到，这里按双拼键位给出等价规则。
+const FLYPY_FUZZY_OPTIONS: [(&str, &str, &[&str]); 9] = [
+    ("zh_z", "zh / z", &["derive/^v/z/"]),
+    ("ch_c", "ch / c", &["derive/^i/c/"]),
+    ("sh_s", "sh / s", &["derive/^u/s/"]),
+    ("n_l", "n / l", &["derive/^n/l/", "derive/^l/n/"]),
+    ("f_h", "f / h", &["derive/^f/h/", "derive/^h/f/"]),
+    ("r_l", "r / l", &["derive/^r/l/", "derive/^l/r/"]),
+    ("an_ang", "an / ang", &["derive/j$/h/", "derive/h$/j/"]),
+    ("en_eng", "en / eng", &["derive/f$/g/", "derive/g$/f/"]),
+    ("in_ing", "in / ing", &["derive/b$/k/", "derive/k$/b/"]),
 ];
 
 /// 场景词库列表：(id, 显示名)。
@@ -165,9 +179,14 @@ impl InputConfig {
     /// 模糊音规则（按勾选项顺序去重展开）。
     pub fn fuzzy_rules(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
-        for (id, _, rules) in FUZZY_OPTIONS {
+        let table: &[(&str, &str, &[&str]); 9] = if self.schema.to_ascii_lowercase().contains("flypy") {
+            &FLYPY_FUZZY_OPTIONS
+        } else {
+            &FUZZY_OPTIONS
+        };
+        for (id, _, rules) in table {
             if self.fuzzy.iter().any(|f| f == id) {
-                for r in rules {
+                for r in *rules {
                     if !out.contains(r) {
                         out.push(*r);
                     }
@@ -439,11 +458,36 @@ pub fn config_path() -> PathBuf {
 /// 这是**唯一的写入口**：设置中心保存设置、状态栏菜单、服务启动自检都走这里，
 /// 免得三处各写一份、迟早写歪。
 ///
-/// 该删就删：不需要补丁时删除文件，返回是否真的改了文件（调用方据此决定
-/// 要不要重建索引）。模糊音现在只通过 `speller/algebra/+` 追加，不会覆盖
-/// 方案自带的规则。
+/// 只维护 `# >>> xunyin-managed` / `# <<< xunyin-managed` 之间的区块，
+/// 用户自己写在该区块外的内容一律保留，不再整份覆盖或删除用户的
+/// `<schema>.custom.yaml`。返回是否真的改了文件（调用方据此决定重建索引）。
 pub fn sync_schema_patch(cfg: &XunyinConfig) -> Result<bool, String> {
     sync_schema_patch_in(cfg, &user_data_dir())
+}
+
+const MANAGED_START: &str = "# >>> xunyin-managed";
+const MANAGED_END: &str = "# <<< xunyin-managed";
+const LEGACY_HEADER: &str = "# 由迅音输入法设置中心生成";
+
+/// 去掉文件里由我们维护的区块；返回区块外的用户内容。
+fn strip_managed_block(text: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed == MANAGED_START {
+            inside = true;
+            continue;
+        }
+        if trimmed == MANAGED_END {
+            inside = false;
+            continue;
+        }
+        if !inside {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 /// [`sync_schema_patch`] 的实现：显式给用户目录，便于单元测试（不碰 %APPDATA%）。
@@ -453,23 +497,67 @@ fn sync_schema_patch_in(cfg: &XunyinConfig, user_dir: &std::path::Path) -> Resul
         return Ok(false);
     }
     let file = user_dir.join(format!("{schema_id}.custom.yaml"));
-    match cfg.input.schema_patch_yaml() {
+    let current = fs::read_to_string(&file).unwrap_or_default();
+    let existed = file.exists();
+    // 旧版本整份生成的文件以固定头开头：整份视为受管内容；否则只剥掉受管区块，
+    // 其余（用户手写 patch）原样保留。
+    let outside = if current.starts_with(LEGACY_HEADER) && !current.contains(MANAGED_START) {
+        String::new()
+    } else {
+        strip_managed_block(&current)
+    };
+    let generated = cfg.input.schema_patch_yaml();
+    let next = match generated {
         Some(content) => {
-            if fs::read_to_string(&file).map(|cur| cur == content).unwrap_or(false) {
-                return Ok(false);
+            // 补丁块内不能出现第二个顶层 `patch:`（那会破坏 YAML），
+            // 只把键值插到现有 `patch:` 段落下，或新建 `patch:`。
+            let mut managed = String::new();
+            managed.push_str(MANAGED_START);
+            managed.push('\n');
+            for line in content.lines() {
+                if line.trim() == "patch:" || line.trim_start().starts_with("# 由迅音输入法设置中心生成") {
+                    continue;
+                }
+                managed.push_str(line);
+                managed.push('\n');
             }
-            fs::create_dir_all(user_dir).map_err(|e| e.to_string())?;
-            fs::write(&file, content).map_err(|e| e.to_string())?;
-            Ok(true)
-        }
-        None => {
-            if file.exists() {
-                fs::remove_file(&file).map_err(|e| e.to_string())?;
-                return Ok(true);
+            managed.push_str(MANAGED_END);
+            managed.push('\n');
+            let mut s = outside.trim_end().to_string();
+            if !s.lines().any(|l| l.trim_end() == "patch:" && !l.starts_with(' ')) {
+                if !s.is_empty() {
+                    s.push('\n');
+                }
+                s.push_str("patch:\n");
+                s.push_str(&managed);
+                s
+            } else {
+                let mut out = String::new();
+                let mut inserted = false;
+                for chunk in format!("{s}\n").split_inclusive('\n') {
+                    out.push_str(chunk);
+                    if !inserted && chunk.trim_end_matches(['\r', '\n']) == "patch:" {
+                        out.push_str(&managed);
+                        inserted = true;
+                    }
+                }
+                out
             }
-            Ok(false)
         }
+        None => outside,
+    };
+    if existed && next == current {
+        return Ok(false);
     }
+    if next.trim().is_empty() {
+        if existed {
+            fs::remove_file(&file).map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    crate::fsutil::write_atomic(&file, next.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 /// 从磁盘读取配置；文件不存在或损坏时返回默认值。
@@ -482,14 +570,8 @@ pub fn load_config() -> XunyinConfig {
 
 /// 写入配置（原子替换）。
 pub fn save_config(cfg: &XunyinConfig) -> std::io::Result<()> {
-    let dir = user_data_dir();
-    fs::create_dir_all(&dir)?;
-    let path = dir.join("config.json");
-    let tmp = dir.join("config.json.tmp");
     let data = serde_json::to_string_pretty(cfg).map_err(std::io::Error::other)?;
-    fs::write(&tmp, data)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    crate::fsutil::write_atomic(&config_path(), data.as_bytes())
 }
 
 /// 带缓存的配置读取（用于 TSF 高频路径）：
@@ -651,9 +733,8 @@ mod tests {
         assert!(!yaml.contains("speller/algebra"), "不再写读音规则");
     }
 
-    /// 方案补丁必须能**删**：旧版本会把口音规则写进 `<schema>.custom.yaml`，功能移除后
-    /// 用户目录里还留着，Rime 会继续按它匹配（「ni 能打出 li 的字」就是这么来的）。
-    /// 这里锁住「不需要补丁 → 文件被删掉」和「内容一致 → 不重写（不触发重建）」。
+    /// 只管理自己的区块：用户手写的 `.custom.yaml` 必须保留；区块删掉后恢复原样，
+    /// 内容一致时不重写（不触发重建）。
     #[test]
     fn sync_schema_patch_writes_and_removes() {
         let base_dir = test_base("xunyin-patch-test");
@@ -663,29 +744,47 @@ mod tests {
         let mut cfg = XunyinConfig::default();
         cfg.input.schema = "t".into();
 
-        // 1) 旧版本留下的口音补丁：不需要补丁时必须删掉
+        // 1) 用户手写的 patch：不需要补丁时原样保留
+        let user_text = "patch:\n  speller/algebra:\n    - derive/^n/l/\n";
         std::fs::write(
             user.join("t.custom.yaml"),
-            "patch:\n  speller/algebra:\n    - derive/^n/l/\n",
+            user_text,
         )
         .unwrap();
-        assert!(sync_schema_patch_in(&cfg, &user).unwrap(), "旧补丁应被删掉");
-        assert!(!user.join("t.custom.yaml").exists(), "文件应已删除");
+        assert!(!sync_schema_patch_in(&cfg, &user).unwrap(), "用户内容不应被改写");
+        assert_eq!(std::fs::read_to_string(user.join("t.custom.yaml")).unwrap(), user_text);
         assert!(!sync_schema_patch_in(&cfg, &user).unwrap(), "再同步不应有变化");
 
-        // 2) 需要补丁（关掉自学习）→ 写文件，且不带任何读音规则
+        // 2) 需要补丁（关掉自学习）→ 追加受管区块，用户内容仍在
         cfg.input.enable_user_dict = false;
         assert!(sync_schema_patch_in(&cfg, &user).unwrap(), "应写入补丁");
         let text = std::fs::read_to_string(user.join("t.custom.yaml")).unwrap();
+        assert!(text.contains("derive/^n/l/"), "用户原有内容被覆盖：{text}");
+        assert!(text.contains("# >>> xunyin-managed"), "缺少受管区块标记：{text}");
         assert!(text.contains("enable_user_dict: false"), "补丁内容不对：{text}");
-        assert!(!text.contains("speller/algebra"), "补丁里不该再有读音规则：{text}");
+        let managed = text
+            .split("# >>> xunyin-managed")
+            .nth(1)
+            .and_then(|s| s.split("# <<< xunyin-managed").next())
+            .unwrap_or("");
+        assert!(!managed.contains("speller/algebra"), "受管补丁里不该有读音规则：{text}");
+        assert_eq!(text.matches("patch:").count(), 1, "不能出现重复 patch 段：{text}");
 
         // 3) 内容没变 → 不重写（不触发重建索引）
         assert!(!sync_schema_patch_in(&cfg, &user).unwrap(), "内容一致时不应重写");
 
-        // 4) 打开自学习 → 补丁不再需要，删除
+        // 4) 打开自学习 → 只删受管区块，用户内容恢复
         cfg.input.enable_user_dict = true;
-        assert!(sync_schema_patch_in(&cfg, &user).unwrap(), "应删除补丁");
+        assert!(sync_schema_patch_in(&cfg, &user).unwrap(), "应移除受管区块");
+        assert_eq!(std::fs::read_to_string(user.join("t.custom.yaml")).unwrap(), user_text);
+
+        // 5) 旧版本整份生成的文件（带固定头）可以被清理
+        std::fs::write(
+            user.join("t.custom.yaml"),
+            format!("{LEGACY_HEADER}\npatch:\n  translator/enable_user_dict: false\n"),
+        )
+        .unwrap();
+        assert!(sync_schema_patch_in(&cfg, &user).unwrap(), "旧生成文件应被清理");
         assert!(!user.join("t.custom.yaml").exists());
 
         let _ = std::fs::remove_dir_all(&base_dir);

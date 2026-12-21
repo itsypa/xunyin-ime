@@ -3,20 +3,31 @@
 //! 这里只生成**额外查询**用的拼音串，绝不替换用户原始输入；原始输入始终
 //! 作为第一选择留在 Rime 主会话里，纠错候选只作为叠加候选提示。
 
-/// 把拼音里连续重复的字母折叠一次（`niiihao` → `nihao`）。
+/// 把拼音里连续 3 个及以上重复字母折叠一次（`niiihao` → `nihao`）。
+///
+/// 两个相同字母常是合法跨音节拼写（如 `xianning` 的 `nn`），不能折叠。
 pub fn collapse_repeats(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut prev: Option<char> = None;
-    for ch in input.chars() {
-        if ch.is_whitespace() {
-            continue;
+    let chars: Vec<char> = input
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let mut out = String::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        let mut j = i + 1;
+        while j < chars.len() && chars[j] == ch {
+            j += 1;
         }
-        let lower = ch.to_ascii_lowercase();
-        if Some(lower) == prev && lower.is_ascii_alphabetic() {
-            continue;
+        if j - i >= 3 && ch.is_ascii_alphabetic() {
+            out.push(ch);
+        } else {
+            for _ in i..j {
+                out.push(ch);
+            }
         }
-        out.push(lower);
-        prev = Some(lower);
+        i = j;
     }
     out
 }
@@ -81,6 +92,7 @@ mod tests {
     fn repeats_collapse() {
         assert_eq!(collapse_repeats("niiihao"), "nihao");
         assert_eq!(collapse_repeats("ni hao"), "nihao");
+        assert_eq!(collapse_repeats("xianning"), "xianning");
         assert_eq!(correction_variants("niiihao"), vec!["nihao"]);
         assert!(correction_variants("nihao").is_empty());
     }

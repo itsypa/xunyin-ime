@@ -658,6 +658,7 @@ impl Core {
         let dst = backup_root().join(format!("userdict_{}", stamp()));
         std::fs::create_dir_all(&dst).map_err(|e| e.to_string())?;
         let mut dicts = 0usize;
+        let mut extra_files = 0usize;
         for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.ends_with(".userdb") && entry.path().is_dir() {
@@ -668,10 +669,13 @@ impl Core {
         for f in user_dict_files(&dir) {
             if let Some(name) = f.file_name() {
                 std::fs::copy(&f, dst.join(name)).map_err(|e| e.to_string())?;
+                extra_files += 1;
             }
         }
-        if dicts == 0 {
-            return Err("没有找到用户词库（还没打字学习过词？）".into());
+        if dicts == 0 && extra_files == 0 {
+            // 失败时清掉刚建的空备份目录，避免它留在备份列表里让人误以为有可用备份
+            let _ = std::fs::remove_dir_all(&dst);
+            return Err("没有找到用户词库或短语文件（还没打字学习过词？）".into());
         }
         Ok(dst)
     }
@@ -704,7 +708,14 @@ impl Core {
                 copy_dir_all(&entry.path(), &safe.join(&name)).map_err(|e| e.to_string())?;
             }
         }
+        // 短语表、自定义标点等文件也会被恢复操作覆盖，恢复到安全快照里
+        for f in user_dict_files(&user) {
+            if let Some(name) = f.file_name() {
+                std::fs::copy(&f, safe.join(name)).map_err(|e| e.to_string())?;
+            }
+        }
         let mut restored = 0usize;
+        let mut restored_files = 0usize;
         for entry in std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let target = user.join(&name);
@@ -716,10 +727,13 @@ impl Core {
                 restored += 1;
             } else if entry.path().is_file() {
                 std::fs::copy(entry.path(), &target).map_err(|e| e.to_string())?;
+                restored_files += 1;
             }
         }
         self.redeploy();
-        Ok(format!("已恢复 {restored} 个词库（恢复前的已备份）"))
+        Ok(format!(
+            "已恢复 {restored} 个词库、{restored_files} 个文件（恢复前的已备份）"
+        ))
     }
 
     // ---------------- 皮肤 ----------------
@@ -893,14 +907,20 @@ impl Core {
     pub fn apply_cell_dicts(&self, enabled: &[String]) -> Result<String, String> {
         let base = std::fs::read_to_string(self.shared_data_dir.join("rime_xunyin.dict.yaml"))
             .map_err(|e| format!("读随包词库清单失败：{e}"))?;
-        let out = regenerate_dict_yaml(&base, enabled);
+        let mut unique = Vec::new();
+        for id in enabled {
+            if !id.trim().is_empty() && !unique.contains(id) {
+                unique.push(id.clone());
+            }
+        }
+        let out = regenerate_dict_yaml(&base, &unique);
         std::fs::create_dir_all(&self.user_data_dir).map_err(|e| e.to_string())?;
         let dst = self.user_data_dir.join("rime_xunyin.dict.yaml");
-        std::fs::write(&dst, out).map_err(|e| e.to_string())?;
+        xunyin_rime::fsutil::write_atomic(&dst, out.as_bytes()).map_err(|e| e.to_string())?;
         self.redeploy();
         Ok(format!(
             "已应用 {} 个细胞词库，正在重建索引（约 1~3 分钟，完成后自动生效）",
-            enabled.len()
+            unique.len()
         ))
     }
 
@@ -910,6 +930,7 @@ impl Core {
         let stage = root.join(format!("diag_{}", stamp()));
         std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(root.join("logs")).ok();
+        let stats = self.dict_stats();
         let info = format!(
             "迅音输入法 诊断包\n生成时间: {}\n版本: {}\n共享数据目录: {}\n用户数据目录: {}\n\
              词库数据: 约 {:.1} MB\n自定义短语: {} 条\n用户词典: {}\n",
@@ -917,27 +938,52 @@ impl Core {
             env!("CARGO_PKG_VERSION"),
             self.shared_data_dir.display(),
             self.user_data_dir.display(),
-            self.dict_stats().table_size_mb,
-            self.dict_stats().custom_phrase_count,
-            if self.dict_stats().user_dict_exists { "已启用" } else { "未创建" },
+            stats.table_size_mb,
+            stats.custom_phrase_count,
+            if stats.user_dict_exists { "已启用" } else { "未创建" },
         );
-        std::fs::write(stage.join("版本与环境.txt"), info).map_err(|e| e.to_string())?;
+        xunyin_rime::fsutil::write_atomic(stage.join("版本与环境.txt").as_path(), info.as_bytes())
+            .map_err(|e| e.to_string())?;
         let cfg_path = user_data_dir().join("config.json");
         if cfg_path.is_file() {
             std::fs::copy(&cfg_path, stage.join("config.json")).map_err(|e| e.to_string())?;
         }
-        for name in ["default.custom.yaml", "xunyin_rich.custom.yaml", "rime_xunyin.schema.yaml"] {
-            let p = self.user_data_dir.join(name);
-            if p.is_file() {
-                std::fs::copy(&p, stage.join(name)).map_err(|e| e.to_string())?;
+        if let Ok(entries) = std::fs::read_dir(&self.user_data_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if safe_custom_patch_name(name) && entry.path().is_file() {
+                    std::fs::copy(entry.path(), stage.join(name)).map_err(|e| e.to_string())?;
+                }
             }
         }
-        // 日志只带尾部 2000 行，避免诊断包过大
-        let log = self.user_data_dir.join("logs").join("tsf.log");
-        if let Ok(text) = std::fs::read_to_string(&log) {
+        let schema_copy = self.user_data_dir.join("rime_xunyin.schema.yaml");
+        if schema_copy.is_file() {
+            std::fs::copy(&schema_copy, stage.join("rime_xunyin.schema.yaml"))
+                .map_err(|e| e.to_string())?;
+        }
+        // 日志只带每个文件尾部 2000 行，避免诊断包过大；覆盖 TSF/服务/设置中心日志。
+        if let Ok(entries) = std::fs::read_dir(self.user_data_dir.join("logs")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+                if !path.is_file() || !(name.ends_with(".log") || name.ends_with(".log.1")) {
+                    continue;
+                }
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    let lines: Vec<&str> = text.lines().collect();
+                    let start = lines.len().saturating_sub(2000);
+                    xunyin_rime::fsutil::write_atomic(&stage.join(name), lines[start..].join("\n").as_bytes())
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        // 引擎日志在 rime 用户目录下（librime 的 log_dir），也一并收集尾部。
+        let rime_log = self.user_data_dir.join("rime").join("rime.log");
+        if let Ok(text) = std::fs::read_to_string(&rime_log) {
             let lines: Vec<&str> = text.lines().collect();
             let start = lines.len().saturating_sub(2000);
-            std::fs::write(stage.join("tsf.log"), lines[start..].join("\n"))
+            xunyin_rime::fsutil::write_atomic(&stage.join("rime.log"), lines[start..].join("\n").as_bytes())
                 .map_err(|e| e.to_string())?;
         }
         let zip = root.join(format!("xunyin-diag-{}.zip", stamp()));
@@ -972,10 +1018,15 @@ impl Core {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = dir.join(format!("config_{}.json", stamp()));
         let mut patches = serde_json::Map::new();
-        for name in ["default.custom.yaml", "xunyin_rich.custom.yaml"] {
-            let p = user_data_dir().join(name);
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                patches.insert(name.to_string(), serde_json::Value::String(text));
+        if let Ok(entries) = std::fs::read_dir(user_data_dir()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if safe_custom_patch_name(name) && entry.path().is_file() {
+                    if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                        patches.insert(name.to_string(), serde_json::Value::String(text));
+                    }
+                }
             }
         }
         let bundle = serde_json::json!({
@@ -985,7 +1036,7 @@ impl Core {
             "patches": patches,
         });
         let text = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        xunyin_rime::fsutil::write_atomic(&path, text.as_bytes()).map_err(|e| e.to_string())?;
         Ok(path)
     }
 
@@ -1003,17 +1054,20 @@ impl Core {
         save_config(&cfg).map_err(|e| e.to_string())?;
         if let Some(map) = v.get("patches").and_then(|p| p.as_object()) {
             for (name, val) in map {
-                if !name.ends_with(".yaml") {
+                // 只允许导入安全的 *.custom.yaml 补丁文件名，拒绝任意路径/文件名，
+                // 防止伪造的配置包通过 `..\..\xxx.yaml` 写文件到用户数据目录之外。
+                if !safe_custom_patch_name(name) {
                     continue;
                 }
                 if let Some(text) = val.as_str() {
-                    let _ = std::fs::write(user_data_dir().join(name), text);
+                    xunyin_rime::fsutil::write_atomic(&user_data_dir().join(name), text.as_bytes())
+                        .map_err(|e| format!("写入补丁 {name} 失败：{e}"))?;
                 }
             }
         }
         // 导入的补丁可能来自旧版本（例如带着已移除的口音规则）：按当前配置重新对齐，
         // 再做重建。否则"恢复设置"反而会把旧规则带回来。
-        let _ = write_schema_patch(&cfg);
+        write_schema_patch(&cfg)?;
         self.redeploy();
         Ok(cfg)
     }
@@ -1047,14 +1101,24 @@ impl Core {
     /// 下载并运行最新安装包（安装器会自己结束本程序/覆盖安装）。
     pub fn download_and_install(&self) -> Result<String, String> {
         let url = self.latest_installer_url()?;
-        let name = url.rsplit('/').next().unwrap_or("XunyinIME-Setup.exe");
+        let raw_name = url.rsplit('/').next().unwrap_or("");
+        let name = if raw_name.ends_with(".exe")
+            && raw_name.len() > 4
+            && !raw_name.contains(['/', '\\', '?', '#'])
+        {
+            raw_name
+        } else {
+            "XunyinIME-Setup.exe"
+        };
         let dst = std::env::temp_dir().join(name);
         let bytes = http_get_bytes(&url)?;
-        if bytes.len() < 100_000 {
+        if bytes.len() < 100_000 || bytes.len() < 2 || &bytes[..2] != b"MZ" {
             return Err(format!("下载内容异常（{} 字节）", bytes.len()));
         }
         std::fs::write(&dst, &bytes).map_err(|e| e.to_string())?;
         std::process::Command::new(&dst)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| format!("启动安装包失败：{e}"))?;
         Ok(format!("已下载并启动安装包：{}", dst.display()))
@@ -1451,14 +1515,28 @@ fn regenerate_dict_yaml(base: &str, enabled: &[String]) -> String {
 
 /// 极简 HTTPS GET（WinHTTP，不引第三方依赖）：检查更新用。
 fn http_get(url: &str) -> Result<String, String> {
-    String::from_utf8(http_get_bytes(url)?).map_err(|e| e.to_string())
+    const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
+    String::from_utf8(http_get_limited(url, MAX_TEXT_BYTES)?).map_err(|e| e.to_string())
 }
+
+/// 下载安装包时允许的最大响应体积，避免异常/恶意响应把内存撑爆。
+const MAX_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
 
 /// 同上，但返回原始字节（下载安装包用）。
 fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
+    http_get_limited(url, MAX_DOWNLOAD_BYTES)
+}
+
+fn http_get_limited(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     use std::ffi::c_void;
     type Handle = *mut c_void;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    // windows-sys：WINHTTP_OPTION_REDIRECT_POLICY = 88；
+    // DISALLOW_HTTPS_TO_HTTP = 1（允许正常跳转，但拒绝降级到 HTTP）。
+    const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+    const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: u32 = 1;
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
     #[link(name = "winhttp")]
     extern "system" {
@@ -1489,7 +1567,22 @@ fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
             context: usize,
         ) -> i32;
         fn WinHttpSetOption(handle: Handle, option: u32, buffer: *const c_void, len: u32) -> i32;
+        fn WinHttpSetTimeouts(
+            session: Handle,
+            resolve_timeout: i32,
+            connect_timeout: i32,
+            send_timeout: i32,
+            receive_timeout: i32,
+        ) -> i32;
         fn WinHttpReceiveResponse(request: Handle, reserved: *mut c_void) -> i32;
+        fn WinHttpQueryHeaders(
+            request: Handle,
+            info_level: u32,
+            name: *const u16,
+            buffer: *mut c_void,
+            buffer_len: *mut u32,
+            index: *mut u32,
+        ) -> i32;
         fn WinHttpReadData(request: Handle, buffer: *mut c_void, to_read: u32, read: *mut u32)
             -> i32;
         fn WinHttpCloseHandle(handle: Handle) -> i32;
@@ -1503,6 +1596,18 @@ fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
+    // 这个函数只服务于固定的 GitHub 请求/资产下载，不接受带凭据、端口或
+    // 控制字符的 URL；路径里的空白/控制字符或片段也直接拒绝。
+    if host.is_empty()
+        || host.contains('@')
+        || host.contains(':')
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+        || path
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '#')
+    {
+        return Err("下载地址不合法".into());
+    }
     let agent = wide("xunyin-ime");
     let host_w = wide(host);
     let path_w = wide(path);
@@ -1512,6 +1617,8 @@ fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
         if session.is_null() {
             return Err("WinHttpOpen 失败".into());
         }
+        // 防止断网/代理异常时把后台线程无限挂住。
+        let _ = WinHttpSetTimeouts(session, 5_000, 5_000, 10_000, 30_000);
         let conn = WinHttpConnect(session, host_w.as_ptr(), 443, 0);
         if conn.is_null() {
             WinHttpCloseHandle(session);
@@ -1531,19 +1638,37 @@ fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
             WinHttpCloseHandle(session);
             return Err("创建请求失败".into());
         }
-        // 允许跟随 301/302：release 网页与资产下载都会跳转
-        let redirect_policy: u32 = 2; // WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS
-        let _ = WinHttpSetOption(
+        // 允许跟随 301/302，但禁止 HTTPS → HTTP 降级
+        let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        let policy_ok = WinHttpSetOption(
             req,
-            16, // WINHTTP_OPTION_REDIRECT_POLICY
+            WINHTTP_OPTION_REDIRECT_POLICY,
             &redirect_policy as *const u32 as *const c_void,
             4,
-        );
+        ) != 0;
+        if !policy_ok {
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(conn);
+            WinHttpCloseHandle(session);
+            return Err("无法设置安全重定向策略".into());
+        }
         let ua = wide("User-Agent: xunyin-ime\r\nAccept: */*\r\n");
         let sent = WinHttpSendRequest(req, ua.as_ptr(), ua.len() as u32 - 1, std::ptr::null(), 0, 0, 0);
         let ok = sent != 0 && WinHttpReceiveResponse(req, std::ptr::null_mut()) != 0;
         let mut body = Vec::new();
+        let mut status_code: u32 = 0;
+        let mut too_large = false;
+        let mut status_ok = false;
         if ok {
+            let mut status_len = std::mem::size_of::<u32>() as u32;
+            status_ok = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_FLAG_NUMBER | WINHTTP_QUERY_STATUS_CODE,
+                std::ptr::null(),
+                &mut status_code as *mut u32 as *mut c_void,
+                &mut status_len,
+                std::ptr::null_mut(),
+            ) != 0;
             let mut buf = [0u8; 4096];
             loop {
                 let mut read: u32 = 0;
@@ -1551,6 +1676,10 @@ fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
                     == 0
                     || read == 0
                 {
+                    break;
+                }
+                if body.len().saturating_add(read as usize) > max_bytes {
+                    too_large = true;
                     break;
                 }
                 body.extend_from_slice(&buf[..read as usize]);
@@ -1561,6 +1690,19 @@ fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
         WinHttpCloseHandle(session);
         if !ok {
             return Err("网络请求失败（检查网络或代理）".into());
+        }
+        if too_large {
+            return Err(format!(
+                "响应内容过大（超过 {} MB）",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+        if !status_ok || !(200..300).contains(&status_code) {
+            return Err(if status_ok {
+                format!("服务器返回 HTTP {status_code}")
+            } else {
+                "无法读取服务器响应状态".to_string()
+            });
         }
         Ok(body)
     }
@@ -1629,7 +1771,18 @@ fn write_kv(path: &Path, pairs: &[(&str, String)]) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let text: String = pairs.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
-    std::fs::write(path, text).map_err(|e| e.to_string())
+    xunyin_rime::fsutil::write_atomic(path, text.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// 方案补丁文件名白名单式校验：只接受用户数据目录顶层的 `*.custom.yaml`，
+/// 拒绝路径分隔符、前缀点和空文件名，防止配置包越界写文件。
+fn safe_custom_patch_name(name: &str) -> bool {
+    name.ends_with(".custom.yaml")
+        && name.len() > ".custom.yaml".len()
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\'])
+        && !name.contains("..")
+        && !name.chars().any(|c| c.is_control())
 }
 
 /// 随包记录的上游词库版本。
@@ -1875,7 +2028,10 @@ pub fn dict_update_state(shared: &Path, user: &Path) -> DictUpdateState {
 pub fn update_dict_now(shared: &Path, user: &Path) -> Result<String, String> {
     let (tag, _) = frost_dict_asset_url()?;
     let cur = bundled_frost_version(shared);
-    if !cur.is_empty() && cur == tag.trim_start_matches('v') {
+    let wanted = tag.trim_start_matches('v');
+    let applied = read_kv(&dict_update_root(user).join("applied.kv"));
+    let applied_tag = kv_get(&applied, "tag");
+    if (!cur.is_empty() && cur == wanted) || applied_tag == wanted {
         return Ok(format!("词库已是最新（{tag}），无需更新"));
     }
     download_dict_update(shared, user)?;
@@ -1979,7 +2135,9 @@ pub fn apply_dict_update(shared: &Path, user: &Path) -> Result<String, String> {
 
     // 备份将被覆盖的文件
     let backup = root.join(format!("backup-{}", stamp()));
+    std::fs::create_dir_all(&backup).map_err(|e| e.to_string())?;
     let mut replaced = 0usize;
+    let mut added: Vec<String> = Vec::new();
     for (rel, _) in &files {
         let dst = target.join(rel);
         if dst.is_file() {
@@ -1989,6 +2147,15 @@ pub fn apply_dict_update(shared: &Path, user: &Path) -> Result<String, String> {
             }
             std::fs::copy(&dst, &b).map_err(|e| e.to_string())?;
             replaced += 1;
+        } else {
+            added.push(rel.replace('\\', "/"));
+        }
+    }
+    // 上游版本记录也要进备份，回滚时随其它文件一起恢复
+    if target == shared {
+        let upstream = shared.join("UPSTREAM.md");
+        if upstream.is_file() {
+            std::fs::copy(&upstream, backup.join("UPSTREAM.md")).map_err(|e| e.to_string())?;
         }
     }
     // 覆盖 / 新增
@@ -2028,6 +2195,7 @@ pub fn apply_dict_update(shared: &Path, user: &Path) -> Result<String, String> {
             ("files", written.to_string()),
             ("target", target.display().to_string()),
             ("backup", backup.display().to_string()),
+            ("added", added.join(";")),
             ("time", stamp()),
         ],
     )?;
@@ -2073,9 +2241,20 @@ pub fn rollback_dict_update(user: &Path) -> Result<String, String> {
             restored += 1;
         }
     }
+    // 删除本次更新新增的文件，否则回滚后它们仍会被 Rime 当作可用词库加载
+    let added = kv_get(&applied, "added");
+    let mut removed = 0usize;
+    for rel in added.split(';').filter(|s| !s.is_empty()) {
+        let dst = target.join(rel);
+        if dst.is_file() && std::fs::remove_file(&dst).is_ok() {
+            removed += 1;
+        }
+    }
     let _ = std::fs::remove_file(root.join("applied.kv"));
-    core_log(&format!("词库更新：已回滚 {restored} 个文件"));
-    Ok(format!("已回滚 {restored} 个词库文件，正在重建索引"))
+    core_log(&format!("词库更新：已回滚 {restored} 个文件，删除 {removed} 个新增文件"));
+    Ok(format!(
+        "已回滚 {restored} 个词库文件，移除 {removed} 个新增文件，正在重建索引"
+    ))
 }
 
 /// 从 JSON 文本里取一个字符串字段（不引 JSON 依赖，够用就行）。
@@ -2225,6 +2404,19 @@ mod tests {
         std::fs::write(&p, "# 只有注释，没有 name\n").unwrap();
         assert!(!dict_file_ok(&p), "没有 name 的不算词库");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn custom_patch_names_are_restricted_to_user_data_root() {
+        assert!(safe_custom_patch_name("default.custom.yaml"));
+        assert!(safe_custom_patch_name("xunyin_flypy.custom.yaml"));
+        assert!(!safe_custom_patch_name("xunyin_rich.schema.yaml"));
+        assert!(!safe_custom_patch_name("..\\outside.custom.yaml"));
+        assert!(!safe_custom_patch_name("../outside.custom.yaml"));
+        assert!(!safe_custom_patch_name("sub/x.custom.yaml"));
+        assert!(!safe_custom_patch_name(".hidden.custom.yaml"));
+        assert!(!safe_custom_patch_name("..custom.yaml"));
+        assert!(!safe_custom_patch_name(".custom.yaml"));
     }
 
     /// 暂存 → 部署 → 回滚的完整文件流程（全程用临时目录，不碰真实词库）。

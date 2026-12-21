@@ -122,33 +122,52 @@ pub fn ready() -> bool {
         .unwrap_or(false)
 }
 
-/// 同步请求：返回服务回复里的 `reply` 字段（失败/超时返回 None，调用方退回本进程逻辑）。
-fn request(msg: serde_json::Value) -> Option<serde_json::Value> {
+enum ReqOutcome {
+    Value(serde_json::Value),
+    /// 请求确定没有送到服务（未连接、暂停期、发送失败、连接坏）。
+    Unsent,
+    /// 已送出但在超时时间内没等到回复：服务可能已经处理了，调用方不能重复处理。
+    TimedOut,
+}
+
+fn request_outcome(msg: serde_json::Value) -> ReqOutcome {
     use std::sync::atomic::Ordering;
     if !ready() {
-        return None;
+        return ReqOutcome::Unsent;
     }
     let until = PAUSE_UNTIL.load(Ordering::Relaxed);
     if until != 0 {
         if now_ms() < until {
-            return None;
+            return ReqOutcome::Unsent;
         }
         PAUSE_UNTIL.store(0, Ordering::Relaxed); // 暂停期结束，再试一次
     }
-    let tx = JOBS.get()?;
+    let Some(tx) = JOBS.get() else {
+        return ReqOutcome::Unsent;
+    };
     let (rtx, rrx) = std::sync::mpsc::channel();
-    tx.send(Job { msg, reply: rtx }).ok()?;
+    if tx.send(Job { msg, reply: rtx }).is_err() {
+        return ReqOutcome::Unsent;
+    }
     match rrx.recv_timeout(Duration::from_millis(REPLY_TIMEOUT_MS)) {
         // worker 明确回了 null = 这条请求没能发出去（连接坏了），别当成服务回复
-        Ok(v) if !v.is_null() => Some(v),
-        Ok(_) => None,
+        Ok(v) if !v.is_null() => ReqOutcome::Value(v),
+        Ok(_) => ReqOutcome::Unsent,
         Err(_) => {
             PAUSE_UNTIL.store(now_ms() + PAUSE_MS, Ordering::Relaxed);
             crate::tsf_log!(
-                "svc: 请求超时（{REPLY_TIMEOUT_MS}ms）→ 这颗键交给本进程逻辑，暂停转发 {PAUSE_MS}ms 后自动重试"
+                "svc: 请求超时（{REPLY_TIMEOUT_MS}ms）→ 服务可能已处理，暂停转发 {PAUSE_MS}ms 后自动重试"
             );
-            None
+            ReqOutcome::TimedOut
         }
+    }
+}
+
+/// 同步请求：返回服务回复里的 `reply` 字段（失败/超时返回 None）。
+fn request(msg: serde_json::Value) -> Option<serde_json::Value> {
+    match request_outcome(msg) {
+        ReqOutcome::Value(v) => Some(v),
+        _ => None,
     }
 }
 
@@ -186,12 +205,37 @@ fn parse_reply(v: serde_json::Value) -> Option<Reply> {
     }
 }
 
+/// 按键交给服务处理后的结果。
+pub enum KeyOutcome {
+    /// 服务明确回复了结果。
+    Reply(Reply),
+    /// 请求确定没送到服务，调用方可以安全地退回本进程逻辑。
+    Unsent,
+    /// 请求已送出但没等到回复：服务可能已经处理了这颗键，不能再重复处理。
+    TimedOut,
+}
+
+impl KeyOutcome {
+    pub fn into_reply(self) -> Option<Reply> {
+        match self {
+            KeyOutcome::Reply(r) => Some(r),
+            _ => None,
+        }
+    }
+}
+
 /// 把一次按键交给服务处理。
-pub fn key(vk: u32, mask: i32, shift: bool) -> Option<Reply> {
-    request(serde_json::json!({
+pub fn key(vk: u32, mask: i32, shift: bool) -> KeyOutcome {
+    match request_outcome(serde_json::json!({
         "t": "key", "vk": vk, "mask": mask, "shift": shift
-    }))
-    .and_then(parse_reply)
+    })) {
+        ReqOutcome::Value(v) => match parse_reply(v) {
+            Some(r) => KeyOutcome::Reply(r),
+            None => KeyOutcome::Unsent,
+        },
+        ReqOutcome::Unsent => KeyOutcome::Unsent,
+        ReqOutcome::TimedOut => KeyOutcome::TimedOut,
+    }
 }
 
 /// 候选窗点击（下标是**显示列表**里的下标，服务负责换算成 Rime 下标）。
@@ -728,7 +772,7 @@ mod tests {
         assert!(ready(), "90s 没能连上服务并完成预热：{}", status_line());
 
         // n → 组合串 + 候选都必须解析出来
-        let r = key(0x4E, 0, false).expect("按键没有回复 → 上游会丢键");
+        let r = key(0x4E, 0, false).into_reply().expect("按键没有回复 → 上游会丢键");
         assert!(r.consume, "N 应当被服务消费");
         assert!(r.engine_ok, "引擎应当就绪");
         assert_eq!(r.preedit, "n", "组合串没解析出来（回包被当成默认值了）");
@@ -736,7 +780,7 @@ mod tests {
         assert!(r.caret > 0, "组合内光标位置要能用");
 
         // 再加一颗键，确认不是只能通一次
-        let r2 = key(0x49, 0, false).expect("第二颗键没有回复");
+        let r2 = key(0x49, 0, false).into_reply().expect("第二颗键没有回复");
         assert!(r2.preedit.starts_with("ni"), "组合串应当累加：{:?}", r2.preedit);
         assert!(!r2.candidates.is_empty());
 
