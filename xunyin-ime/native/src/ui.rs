@@ -57,6 +57,10 @@ const FS_PAGE: i32 = 21;
 const FS_SECTION: i32 = 16;
 const FS_BODY: i32 = 14;
 const FS_CAPTION: i32 = 12;
+/// 侧栏功能项字号：介于分类标题与说明文字之间
+const FS_NAV_ITEM: i32 = 13;
+/// 侧栏分类标题字号
+const FS_NAV_GROUP: i32 = 16;
 
 // 纵向节奏也收成几档：卡片标题 48、每个设置行 48、卡片底部留白 12。
 // 所有卡片高度都由 `card_h(行数)` 算出来，不再一页手写一串 92/226/330 ——
@@ -157,22 +161,46 @@ impl Column {
 }
 
 /// 侧栏导航内容的总高度（不含顶部品牌区与底部页脚）。
-/// 导航按“组标题 20 + 条目 30，组间留 10”纵向排布。
+/// 手风琴式导航：只显示分类标题（22），展开的分类才显示其下的条目（26），组间留 8。
 fn nav_content_h(app: &App) -> i32 {
+    let groups = nav_group_ranges();
     let mut h = 0;
-    let mut last_group = "";
-    for page in PAGES.iter() {
-        if page.group != last_group {
-            if !last_group.is_empty() {
-                h += app.s(10);
-            }
-            h += app.s(20);
-            last_group = page.group;
+    for (gi, (_start, count)) in groups.iter().enumerate() {
+        h += app.s(NAV_GROUP_H);
+        if app.nav_open == Some(gi) {
+            h += app.s(26) * (*count as i32);
         }
-        h += app.s(30);
+        if gi + 1 < groups.len() {
+            h += app.s(8);
+        }
     }
     h
 }
+
+/// 分类区间：(起始页下标, 该分类的页数)，顺序与 PAGES 一致。
+fn nav_group_ranges() -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < PAGES.len() {
+        let start = i;
+        let group = PAGES[i].group;
+        while i < PAGES.len() && PAGES[i].group == group {
+            i += 1;
+        }
+        out.push((start, i - start));
+    }
+    out
+}
+
+/// 页面所属的分类下标。
+fn nav_group_of_page(page: usize) -> usize {
+    nav_group_ranges()
+        .iter()
+        .position(|(start, count)| page >= *start && page < start + count)
+        .unwrap_or(0)
+}
+
+const NAV_GROUP_H: i32 = 22;
 
 /// 在资源管理器里定位到某个文件（explorer /select,<path>）。
 fn reveal_in_explorer(path: &std::path::Path) {
@@ -332,6 +360,7 @@ fn argb(a: u32, alpha: f32) -> u32 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Id {
     Nav(usize),
+    NavGroup(usize),
     ThemePreset(usize),
     ColorPick(usize),
     SkinExport,
@@ -421,6 +450,7 @@ enum Id {
     CloudUrl,
     CloudPull,
     SyncDir,
+    SyncDevice,
     SyncPass,
     SyncPush,
     SyncPull,
@@ -448,6 +478,7 @@ enum Focus {
     PhraseWeight,
     CloudUrl,
     SyncDir,
+    SyncDevice,
     SyncPass,
 }
 
@@ -455,9 +486,9 @@ enum Focus {
 
 /// 一页设置：图标、标题、一句说明、所属分组。
 ///
-/// 侧栏按"输入 / 外观 / 词库 / 效率 / 系统"五组组织，每组只放同一主题的页；
+/// 侧栏按"输入 / 按键 / 词库 / 外观 / 效率与统计 / 云与隐私 / 系统"七组组织，每组只放同一主题的页；
 /// 每页再只放同一类设置，长页面拆开，避免一页塞进十来张卡片。
-/// 侧栏在窗口较矮时可滚动，保证 16 页在小窗口里也能全部到达。
+/// 侧栏在窗口较矮时可滚动，保证全部页面在小窗口里也能到达。
 ///
 /// 口音（模糊音）按需开启：每个规则向当前方案的 speller/algebra 追加一条 derive，
 /// 默认关闭，不改变标准读音候选。
@@ -473,43 +504,96 @@ struct PageDef {
 /// E765 键盘、E8D4 键帽、E790 调色板、E7F4 显示器、
 /// E8C4 状态条、E8F1 书架、E8A5 文档、E946 圆圈 i、E713 齿轮、E896 下载、
 /// E9D9 统计图、E74E 保存、E7C3 页面、E8B7 文档、E70F 画笔。
-const PAGES: [PageDef; 16] = [
-    PageDef { icon: "\u{E765}", title: "常规输入", subtitle: "输入方案、每页候选数与中英输入模式", group: "输入" },
-    PageDef { icon: "\u{E8B7}", title: "候选与学习", subtitle: "候选来源、词语联想、自学习与快捷输入", group: "输入" },
-    PageDef { icon: "\u{E8D4}", title: "按键与标点", subtitle: "回车、切换键、拼音分隔符、自定义标点与模糊音", group: "输入" },
-    PageDef { icon: "\u{E790}", title: "主题与配色", subtitle: "候选窗预览、主题预设与逐项配色", group: "外观" },
-    PageDef { icon: "\u{E7F4}", title: "候选窗", subtitle: "排列、字体、字号、圆角与内边距", group: "外观" },
-    PageDef { icon: "\u{E8C4}", title: "状态栏", subtitle: "右下角状态栏的显示与边距", group: "外观" },
-    PageDef { icon: "\u{E70F}", title: "皮肤中心", subtitle: "界面皮肤资源、皮肤包导入导出", group: "外观" },
-    PageDef { icon: "\u{E8F1}", title: "词库管理", subtitle: "词库统计与上游词库更新", group: "词库" },
+/// 每个页面只承载一个功能模块：多张卡片意味着应该继续拆分。
+const PAGES: [PageDef; 35] = [
+    // 输入
+    PageDef { icon: "\u{E765}", title: "输入方案", subtitle: "默认输入方案与每页候选数", group: "输入" },
+    PageDef { icon: "\u{E8D4}", title: "输入模式", subtitle: "全半角、中英标点、默认中英与按应用记忆", group: "输入" },
+    PageDef { icon: "\u{E8B7}", title: "候选来源", subtitle: "Emoji、英文单词与自定义短语候选", group: "输入" },
+    PageDef { icon: "\u{E8F1}", title: "热词与场景", subtitle: "本地热词、场景热词与当前场景", group: "输入" },
+    PageDef { icon: "\u{E9D9}", title: "学习与联想", subtitle: "用户词典自学习、词语联想与长句预测", group: "输入" },
+    PageDef { icon: "\u{E765}", title: "快捷输入", subtitle: "rq / sj / v 算式等快捷输入", group: "输入" },
+    PageDef { icon: "\u{E8D2}", title: "模糊音", subtitle: "相近读音一并匹配；开启后重建索引生效", group: "输入" },
+    PageDef { icon: "\u{E8D2}", title: "拼写纠错", subtitle: "重复按键与英文尾缀的受控纠错", group: "输入" },
+    // 按键
+    PageDef { icon: "\u{E8D4}", title: "按键行为", subtitle: "回车、中英切换键、拼音分隔符与删词键", group: "按键" },
+    PageDef { icon: "\u{E70F}", title: "自定义标点", subtitle: "自定义按键与上屏文本的标点映射", group: "按键" },
+    // 词库
+    PageDef { icon: "\u{E8F1}", title: "词库概览", subtitle: "自定义短语、词库数据与用户词典统计", group: "词库" },
+    PageDef { icon: "\u{E896}", title: "上游词库更新", subtitle: "更新词库、校验并回滚上次部署", group: "词库" },
     PageDef { icon: "\u{E74E}", title: "用户词库", subtitle: "备份、导出、恢复与清空用户词库", group: "词库" },
-    PageDef { icon: "\u{E7C3}", title: "导入与扩展", subtitle: "导入 txt / 搜狗词库与细胞词库", group: "词库" },
+    PageDef { icon: "\u{E8E5}", title: "导入词库", subtitle: "导入 txt / 搜狗 .scel 词库与导出词库", group: "词库" },
+    PageDef { icon: "\u{E8F1}", title: "细胞词库", subtitle: "按专业领域勾选细胞词库并应用重建索引", group: "词库" },
     PageDef { icon: "\u{E8A5}", title: "自定义短语", subtitle: "按编码直达常用词句，添加后立即生效", group: "词库" },
-    PageDef { icon: "\u{E765}", title: "快捷键", subtitle: "按键速查与状态栏操作入口", group: "效率" },
-    PageDef { icon: "\u{E9D9}", title: "输入统计", subtitle: "上屏字数、输入速度与使用天数", group: "效率" },
-    PageDef { icon: "\u{E713}", title: "维护与备份", subtitle: "目录、恢复默认、诊断包与配置备份", group: "系统" },
-    PageDef { icon: "\u{E896}", title: "更新与关于", subtitle: "检查新版本、下载安装与引擎版本", group: "系统" },
-    PageDef { icon: "\u{E72E}", title: "同步与隐私", subtitle: "云端热词、加密同步与云端能力开关", group: "系统" },
+    // 外观
+    PageDef { icon: "\u{E790}", title: "候选窗预览", subtitle: "实时预览当前主题与候选窗样式", group: "外观" },
+    PageDef { icon: "\u{E790}", title: "主题预设", subtitle: "浅色、深色、护眼预设与配色文件导入导出", group: "外观" },
+    PageDef { icon: "\u{E790}", title: "自定义颜色", subtitle: "主色调、背景、文字、选中、注释与边框颜色", group: "外观" },
+    PageDef { icon: "\u{E7F4}", title: "候选窗布局", subtitle: "排列方向、跟随位置与候选字体", group: "外观" },
+    PageDef { icon: "\u{E7F4}", title: "候选窗外观", subtitle: "字号、不透明度与圆角", group: "外观" },
+    PageDef { icon: "\u{E7F4}", title: "候选窗显示内容", subtitle: "候选序号与候选注释显示开关", group: "外观" },
+    PageDef { icon: "\u{E7F4}", title: "候选窗间距", subtitle: "左右/上下内边距、最小宽度与横排间距", group: "外观" },
+    PageDef { icon: "\u{E8C4}", title: "状态栏", subtitle: "右下角状态栏的显示与边距", group: "外观" },
+    PageDef { icon: "\u{E70F}", title: "皮肤资源", subtitle: "界面皮肤资源缩略图与资源格式说明", group: "外观" },
+    PageDef { icon: "\u{E74E}", title: "皮肤包管理", subtitle: "皮肤包导入导出、恢复内置皮肤与皮肤目录", group: "外观" },
+    // 效率与统计
+    PageDef { icon: "\u{E765}", title: "快捷键", subtitle: "按键速查与状态栏操作入口", group: "效率与统计" },
+    PageDef { icon: "\u{E9D9}", title: "输入统计", subtitle: "上屏字数、输入速度与使用天数", group: "效率与统计" },
+    // 云与隐私
+    PageDef { icon: "\u{E72E}", title: "云端热词", subtitle: "云端能力开关与手动拉取云端热词（默认关闭）", group: "云与隐私" },
+    PageDef { icon: "\u{E72E}", title: "加密同步", subtitle: "端到端加密同步目录、设备名称与口令", group: "云与隐私" },
+    PageDef { icon: "\u{E72E}", title: "隐私模式", subtitle: "不记录学习与词频", group: "云与隐私" },
+    // 系统
+    PageDef { icon: "\u{E713}", title: "维护操作", subtitle: "打开目录、清空日志、恢复默认、重载与重新部署", group: "系统" },
+    PageDef { icon: "\u{E74E}", title: "备份与诊断", subtitle: "导出诊断包、导入导出全部设置与恢复内置皮肤", group: "系统" },
+    PageDef { icon: "\u{E896}", title: "应用更新", subtitle: "检查新版本、打开下载页与下载安装", group: "系统" },
+    PageDef { icon: "\u{E946}", title: "关于与许可", subtitle: "版本信息、输入引擎版本与开源许可", group: "系统" },
 ];
-const PAGES_EMOJI: [&str; 16] = ["⌨", "📋", "⌨", "🎨", "▣", "▤", "✎", "📚", "💾", "📥", "📝", "⌨", "📊", "🛠", "ℹ", "🔒"];
+const PAGES_EMOJI: [&str; 35] = [
+    "⌨", "⌨", "📋", "📚", "🧠", "⚡", "🔤", "✏", "⌨", "✎",
+    "📚", "⬆", "💾", "📥", "🧩", "📝",
+    "🎨", "🎨", "🎨", "▣", "▣", "▣", "▣", "▤", "🧩", "📦",
+    "⌨", "📊",
+    "☁", "🔐", "🔒",
+    "🛠", "📦", "⬇", "ℹ",
+];
 
 // 页面在 PAGES / paint 分派 / 计时器刷新中的下标必须对应同一份定义。
 const PAGE_INPUT: usize = 0;
-const PAGE_INPUT_ASSIST: usize = 1;
-const PAGE_KEYS: usize = 2;
-const PAGE_APPEARANCE: usize = 3;
-const PAGE_CANDIDATE: usize = 4;
-const PAGE_STATUS: usize = 5;
-const PAGE_SKIN: usize = 6;
-const PAGE_DICT: usize = 7;
-const PAGE_USER_DICT: usize = 8;
-const PAGE_DICT_EXT: usize = 9;
-const PAGE_PHRASES: usize = 10;
-const PAGE_SHORTCUTS: usize = 11;
-const PAGE_STATS: usize = 12;
-const PAGE_MAINTENANCE: usize = 13;
-const PAGE_UPDATE_ABOUT: usize = 14;
-const PAGE_PRIVACY: usize = 15;
+const PAGE_INPUT_MODE: usize = 1;
+const PAGE_CANDIDATE_SOURCE: usize = 2;
+const PAGE_HOTWORDS: usize = 3;
+const PAGE_LEARNING: usize = 4;
+const PAGE_QUICK_INPUT: usize = 5;
+const PAGE_FUZZY: usize = 6;
+const PAGE_CORRECTION: usize = 7;
+const PAGE_KEYS: usize = 8;
+const PAGE_PUNCT: usize = 9;
+const PAGE_DICT_STATS: usize = 10;
+const PAGE_DICT_UPDATE: usize = 11;
+const PAGE_USER_DICT: usize = 12;
+const PAGE_DICT_IMPORT: usize = 13;
+const PAGE_CELL_DICTS: usize = 14;
+const PAGE_PHRASES: usize = 15;
+const PAGE_THEME_PREVIEW: usize = 16;
+const PAGE_THEME_PRESET: usize = 17;
+const PAGE_CUSTOM_COLORS: usize = 18;
+const PAGE_CANDIDATE_LAYOUT: usize = 19;
+const PAGE_CANDIDATE_LOOK: usize = 20;
+const PAGE_CANDIDATE_CONTENT: usize = 21;
+const PAGE_CANDIDATE_SPACING: usize = 22;
+const PAGE_STATUS: usize = 23;
+const PAGE_SKIN: usize = 24;
+const PAGE_SKIN_PACK: usize = 25;
+const PAGE_SHORTCUTS: usize = 26;
+const PAGE_STATS: usize = 27;
+const PAGE_CLOUD: usize = 28;
+const PAGE_SYNC: usize = 29;
+const PAGE_PRIVACY: usize = 30;
+const PAGE_MAINTENANCE: usize = 31;
+const PAGE_BACKUP: usize = 32;
+const PAGE_UPDATE: usize = 33;
+const PAGE_ABOUT: usize = 34;
 
 struct App {
     hwnd: HWND,
@@ -538,6 +622,8 @@ struct App {
     /// 侧栏自己的滚动偏移（页面很多、窗口较矮时用滚轮滚动导航）
     nav_scroll: i32,
     nav_max: i32,
+    /// 当前展开的分类下标；None 表示全部分类收起，只显示分类标题。
+    nav_open: Option<usize>,
     hits: Vec<Hit>,
     hover: Option<Id>,
     pressed: Option<Id>,
@@ -558,6 +644,8 @@ struct App {
     cloud_url: String,
     /// 同步目录（编辑中；空则用默认用户数据目录下的 sync）
     sync_dir: String,
+    /// 同步设备名（编辑中；空则使用本机名）
+    sync_device: String,
     /// 同步口令（不写盘、不上传，操作结束后清空）
     sync_pass: String,
     /// 当前选中的短语（在 phrase_rows 里的下标）
@@ -571,6 +659,11 @@ struct App {
     font_title: HFONT,
     /// 分组标题（卡片标题）：比正文大一档、半粗
     font_section: HFONT,
+    /// 侧栏功能项字体（比分类标题小一档，便于区分主从）
+    font_nav_item: HFONT,
+    font_nav_item_bold: HFONT,
+    /// 侧栏分类标题字体（圆润的常规字重，避免半粗字重显得生硬）
+    font_nav_group: HFONT,
     /// 图标字体（Segoe Fluent Icons / Segoe MDL2 Assets）；取不到时用 emoji 兜底
     font_icon: HFONT,
     icon_font_ok: bool,
@@ -862,6 +955,7 @@ impl App {
         let theme = theme_from(&cfg, dark);
         let cloud_url = cfg.cloud.hotwords_url.clone();
         let sync_dir = cfg.sync.dir.clone();
+        let sync_device = cfg.sync.device_name.clone();
         let mut app = Box::new(App {
             hwnd,
             core,
@@ -875,6 +969,7 @@ impl App {
             scroll: 0,
             nav_scroll: 0,
             nav_max: 0,
+            nav_open: None,
             hits: Vec::new(),
             hover: None,
             pressed: None,
@@ -890,6 +985,7 @@ impl App {
             phrase_weight: String::new(),
             cloud_url,
             sync_dir,
+            sync_device,
             sync_pass: String::new(),
             phrase_sel: None,
             skins,
@@ -907,6 +1003,9 @@ impl App {
             font_small: HFONT::default(),
             font_title: HFONT::default(),
             font_section: HFONT::default(),
+            font_nav_item: HFONT::default(),
+            font_nav_item_bold: HFONT::default(),
+            font_nav_group: HFONT::default(),
             font_icon: HFONT::default(),
             icon_font_ok: false,
             toast: String::new(),
@@ -945,7 +1044,7 @@ impl App {
             app.gdiplus = token;
         }
         app.rebuild_fonts();
-        // 调试用：XUNYIN_UI_PAGE=0..14 直接打开指定页（配合 XUNYIN_UI_DUMP 检查布局）
+        // 调试用：XUNYIN_UI_PAGE=0..34 直接打开指定页（配合 XUNYIN_UI_DUMP 检查布局）
         if let Ok(p) = std::env::var("XUNYIN_UI_PAGE") {
             if let Ok(n) = p.trim().parse::<usize>() {
                 app.page = n.min(PAGES.len() - 1);
@@ -1474,6 +1573,7 @@ impl App {
                 | (Id::PhraseWeight, Focus::PhraseWeight)
                 | (Id::CloudUrl, Focus::CloudUrl)
                 | (Id::SyncDir, Focus::SyncDir)
+                | (Id::SyncDevice, Focus::SyncDevice)
                 | (Id::SyncPass, Focus::SyncPass)
         );
         unsafe {
@@ -1672,6 +1772,9 @@ unsafe fn font_face_name(font: &HFONT) -> String {
                 self.font_small,
                 self.font_title,
                 self.font_section,
+                self.font_nav_item,
+                self.font_nav_item_bold,
+                self.font_nav_group,
                 self.font_icon,
             ] {
                 if !f.0.is_null() {
@@ -1703,11 +1806,16 @@ unsafe fn font_face_name(font: &HFONT) -> String {
             self.font_small = mk(FS_CAPTION, FW_NORMAL.0 as i32);
             self.font_title = mk(FS_PAGE, FW_SEMIBOLD.0 as i32);
             self.font_section = mk(FS_SECTION, FW_SEMIBOLD.0 as i32);
+            // 侧栏主从字体：分类用方正楷体_GBK，功能模块用方正仿宋_GBK；
+            // 缺少字体时 mk_family 会回退到系统默认字体，不会导致崩溃
+            self.font_nav_item = mk_family("方正仿宋_GBK", FS_NAV_ITEM, FW_NORMAL.0 as i32);
+            self.font_nav_item_bold = mk_family("方正仿宋_GBK", FS_NAV_ITEM, FW_SEMIBOLD.0 as i32);
+            self.font_nav_group = mk_family("方正楷体_GBK", FS_NAV_GROUP, FW_NORMAL.0 as i32);
             // 侧栏图标：Win11 是 Segoe Fluent Icons，Win10 是 Segoe MDL2 Assets，
             // 两者这几个码位是同一套（都实测过点阵）。都没有（精简系统）就退回 emoji。
             let mut icon_ok = false;
             for family in ["Segoe Fluent Icons", "Segoe MDL2 Assets"] {
-                let f = mk_family(family, 20, FW_NORMAL.0 as i32);
+            let f = mk_family(family, 18, FW_NORMAL.0 as i32);
                 if Self::font_face_exists(&f) {
                     self.font_icon = f;
                     icon_ok = true;
@@ -1814,6 +1922,7 @@ unsafe fn font_face_name(font: &HFONT) -> String {
         self.saved = fresh;
         self.cloud_url = self.cfg.cloud.hotwords_url.clone();
         self.sync_dir = self.cfg.sync.dir.clone();
+        self.sync_device = self.cfg.sync.device_name.clone();
         self.theme = theme_from(&self.cfg, self.theme.dark);
         set_dark_title_bar(self.hwnd, self.theme.dark);
     }
@@ -2407,6 +2516,7 @@ impl App {
                 | Id::PhraseWeight
                 | Id::CloudUrl
                 | Id::SyncDir
+                | Id::SyncDevice
                 | Id::SyncPass
         ) {
             self.clear_focus();
@@ -2429,7 +2539,14 @@ impl App {
         match id {
             Id::Nav(i) => {
                 self.page = i;
+                self.nav_open = Some(nav_group_of_page(i));
                 self.scroll = 0;
+                self.combo_open = None;
+                self.clear_focus();
+            }
+            Id::NavGroup(g) => {
+                // 手风琴：点开一个分组时自动收起上一个，再点一次可收起当前分组
+                self.nav_open = if self.nav_open == Some(g) { None } else { Some(g) };
                 self.combo_open = None;
                 self.clear_focus();
             }
@@ -2613,6 +2730,7 @@ impl App {
             Id::PhraseWeight => self.focus_text(Focus::PhraseWeight),
             Id::CloudUrl => self.focus_text(Focus::CloudUrl),
             Id::SyncDir => self.focus_text(Focus::SyncDir),
+            Id::SyncDevice => self.focus_text(Focus::SyncDevice),
             Id::SyncPass => self.focus_text(Focus::SyncPass),
             Id::CloudPull => {
                 self.cfg.cloud.hotwords_url = self.cloud_url.trim().to_string();
@@ -2624,6 +2742,7 @@ impl App {
             }
             Id::SyncPush => {
                 self.cfg.sync.dir = self.sync_dir.trim().to_string();
+                self.cfg.sync.device_name = self.sync_device.trim().to_string();
                 self.save_now();
                 let pass = self.sync_pass.clone();
                 match xunyin_rime::sync::push(&pass) {
@@ -2636,6 +2755,7 @@ impl App {
             }
             Id::SyncPull => {
                 self.cfg.sync.dir = self.sync_dir.trim().to_string();
+                self.cfg.sync.device_name = self.sync_device.trim().to_string();
                 self.save_now();
                 let pass = self.sync_pass.clone();
                 match xunyin_rime::sync::pull(&pass) {
@@ -2750,6 +2870,7 @@ impl App {
                             self.saved = self.cfg.clone();
                             self.cloud_url = self.cfg.cloud.hotwords_url.clone();
                             self.sync_dir = self.cfg.sync.dir.clone();
+                            self.sync_device = self.cfg.sync.device_name.clone();
                             self.theme = theme_from(&self.cfg, self.theme.dark);
                             self.mark_dirty();
                             self.toast("皮肤已套用");
@@ -3002,6 +3123,7 @@ impl App {
                 self.saved = self.cfg.clone();
                 self.cloud_url = self.cfg.cloud.hotwords_url.clone();
                 self.sync_dir = self.cfg.sync.dir.clone();
+                self.sync_device = self.cfg.sync.device_name.clone();
                 self.theme = theme_from(&self.cfg, self.theme.dark);
                 self.toast("已恢复默认设置（正在重建索引）");
             }
@@ -3518,6 +3640,11 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                             app.caret_on = true;
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
+                        (0x08, Focus::SyncDevice) => {
+                            app.sync_device.pop();
+                            app.caret_on = true;
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
                         (0x08, Focus::SyncPass) => {
                             app.sync_pass.pop();
                             app.caret_on = true;
@@ -3546,6 +3673,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                                 Focus::PhraseWeight => app.phrase_weight.push(ch),
                                 Focus::CloudUrl => app.cloud_url.push(ch),
                                 Focus::SyncDir => app.sync_dir.push(ch),
+                                Focus::SyncDevice => app.sync_device.push(ch),
                                 Focus::SyncPass => app.sync_pass.push(ch),
                                 Focus::None => {}
                             }
@@ -3800,7 +3928,8 @@ fn paint(app: &mut App) {
             };
             text(mem, sr, "设置中心", app.font_small, t.text3, DT_LEFT, true);
         }
-        // 分组导航：组名小号浅色字 + 30px 条目；五组 15 页，窗口较矮时滚轮滚动侧栏。
+        // 手风琴式分组导航：默认只显示分类标题；点开分类才显示其下的条目，
+        // 点开下一个分类时自动收起上一个分类。窗口较矮时仍可滚轮滚动侧栏。
         // 导航区域与底部页脚隔开，裁剪后只绘制可见部分，避免条目压到页脚。
         let nav_top = app.s(78);
         let nav_bot = h - app.s(64);
@@ -3808,84 +3937,117 @@ fn paint(app: &mut App) {
         app.nav_max = (nav_top + nav_content - nav_bot).max(0);
         app.nav_scroll = app.nav_scroll.clamp(0, app.nav_max);
         let mut ny = nav_top - app.nav_scroll;
-        let mut last_group = "";
-        let nav_h = app.s(30);
+        let groups = nav_group_ranges();
+        let nav_h = app.s(26);
         let saved_dc = SaveDC(mem);
         let _ = IntersectClipRect(mem, 0, nav_top, side_w, nav_bot);
-        for (i, page) in PAGES.iter().enumerate() {
-            if page.group != last_group {
-                if !last_group.is_empty() {
-                    ny += app.s(10);
-                }
-                let gr = RECT {
-                    left: app.s(23),
-                    top: ny,
-                    right: side_w - app.s(12),
-                    bottom: ny + app.s(18),
-                };
-                text(mem, gr, page.group, app.font_small, t.text3, DT_LEFT, true);
-                ny += app.s(20);
-                last_group = page.group;
-            }
-            let r = RECT {
+        for (gi, (start, count)) in groups.iter().enumerate() {
+            let open = app.nav_open == Some(gi);
+            let gh = app.s(NAV_GROUP_H);
+            let header = RECT {
                 left: app.s(10),
                 top: ny,
                 right: side_w - app.s(10),
-                bottom: ny + app.s(30),
+                bottom: ny + gh,
             };
-            let id = Id::Nav(i);
-            let sel = app.page == i;
-            let hot = app.hover == Some(id);
-            if r.bottom > nav_top && r.top < nav_bot {
-                if let Some(g) = Gfx::new(mem) {
-                    if sel {
-                        g.fill_round(r, R_CTRL, t.accent_soft);
-                    } else if hot {
-                        g.fill_round(r, R_CTRL, t.hover);
-                    }
-                }
-                // 选中态：胶囊底色 + 胶囊内侧一条圆角指示条（比整块高亮底更克制）
-                if sel {
+            let header_id = Id::NavGroup(gi);
+            if header.bottom > nav_top && header.top < nav_bot {
+                if app.hover == Some(header_id) {
                     if let Some(g) = Gfx::new(mem) {
-                        let cy = (r.top + r.bottom) / 2;
-                        g.fill_round(
-                            RECT {
-                                left: r.left + app.s(5),
-                                top: cy - app.s(7),
-                                right: r.left + app.s(8),
-                                bottom: cy + app.s(7),
-                            },
-                            app.s(2),
-                            t.accent,
-                        );
+                        g.fill_round(header, R_CTRL, t.hover);
                     }
                 }
-                let (glyph, ifont) = if app.icon_font_ok {
-                    (page.icon, app.font_icon)
-                } else {
-                    (PAGES_EMOJI[i], app.font)
+                let label = RECT {
+                    left: app.s(23),
+                    top: ny,
+                    right: header.right - app.s(6),
+                    bottom: ny + gh,
                 };
-                let ir = RECT { left: r.left + app.s(13), top: r.top, right: r.left + app.s(37), bottom: r.bottom };
-                text(mem, ir, glyph, ifont, if sel { t.accent } else { t.text2 }, DT_LEFT, true);
-                let nr = RECT { left: r.left + app.s(41), top: r.top, right: r.right - app.s(6), bottom: r.bottom };
                 text(
                     mem,
-                    nr,
-                    page.title,
-                    if sel { app.font_bold } else { app.font },
-                    if sel { t.text } else { t.text2 },
+                    label,
+                    PAGES[*start].group,
+                    app.font_nav_group,
+                    if open { t.accent } else { t.text2 },
                     DT_LEFT,
                     true,
                 );
-                let hr = RECT {
-                    left: r.left,
-                    top: r.top.max(nav_top),
-                    right: r.right,
-                    bottom: r.bottom.min(nav_bot),
+                let hit_rect = RECT {
+                    left: header.left,
+                    top: header.top.max(nav_top),
+                    right: header.right,
+                    bottom: header.bottom.min(nav_bot),
                 };
-                app.hits.push(Hit { id, rect: hr });
+                app.hits.push(Hit { id: header_id, rect: hit_rect });
             }
-            ny += nav_h;
+            ny += gh;
+            if open {
+                for i in *start..*start + *count {
+                    let page = &PAGES[i];
+                    let r = RECT {
+                        left: app.s(10),
+                        top: ny,
+                        right: side_w - app.s(10),
+                        bottom: ny + app.s(26),
+                    };
+                    let id = Id::Nav(i);
+                    let sel = app.page == i;
+                    let hot = app.hover == Some(id);
+                    if r.bottom > nav_top && r.top < nav_bot {
+                        if let Some(g) = Gfx::new(mem) {
+                            if sel {
+                                g.fill_round(r, R_CTRL, t.accent_soft);
+                            } else if hot {
+                                g.fill_round(r, R_CTRL, t.hover);
+                            }
+                        }
+                        // 选中态：胶囊底色 + 胶囊内侧一条圆角指示条（比整块高亮底更克制）
+                        if sel {
+                            if let Some(g) = Gfx::new(mem) {
+                                let cy = (r.top + r.bottom) / 2;
+                                g.fill_round(
+                                    RECT {
+                                        left: r.left + app.s(5),
+                                        top: cy - app.s(6),
+                                        right: r.left + app.s(8),
+                                        bottom: cy + app.s(6),
+                                    },
+                                    app.s(2),
+                                    t.accent,
+                                );
+                            }
+                        }
+                        let (glyph, ifont) = if app.icon_font_ok {
+                            (page.icon, app.font_icon)
+                        } else {
+                            (PAGES_EMOJI[i], app.font_nav_item)
+                        };
+                        let ir = RECT { left: r.left + app.s(12), top: r.top, right: r.left + app.s(34), bottom: r.bottom };
+                        text(mem, ir, glyph, ifont, if sel { t.accent } else { t.text2 }, DT_LEFT, true);
+                        let nr = RECT { left: r.left + app.s(37), top: r.top, right: r.right - app.s(6), bottom: r.bottom };
+                        text(
+                            mem,
+                            nr,
+                            page.title,
+                            if sel { app.font_nav_item_bold } else { app.font_nav_item },
+                            if sel { t.text } else { t.text2 },
+                            DT_LEFT,
+                            true,
+                        );
+                        let hr = RECT {
+                            left: r.left,
+                            top: r.top.max(nav_top),
+                            right: r.right,
+                            bottom: r.bottom.min(nav_bot),
+                        };
+                        app.hits.push(Hit { id, rect: hr });
+                    }
+                    ny += nav_h;
+                }
+            }
+            if gi + 1 < groups.len() {
+                ny += app.s(8);
+            }
         }
         if saved_dc != 0 {
             let _ = RestoreDC(mem, saved_dc);
@@ -3949,21 +4111,40 @@ fn paint(app: &mut App) {
         let _ = SelectClipRgn(mem, Some(clip));
         let used = match app.page {
             i if i == PAGE_INPUT => draw_input(app, mem, cx, cy0 - app.scroll, cw),
-            i if i == PAGE_INPUT_ASSIST => draw_input_assist(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_INPUT_MODE => draw_input_mode(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_CANDIDATE_SOURCE => draw_candidate_source(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_HOTWORDS => draw_hotwords(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_LEARNING => draw_learning(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_QUICK_INPUT => draw_quick_input(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_KEYS => draw_keys(app, mem, cx, cy0 - app.scroll, cw),
-            i if i == PAGE_APPEARANCE => draw_appearance(app, mem, cx, cy0 - app.scroll, cw),
-            i if i == PAGE_CANDIDATE => draw_candidate(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_PUNCT => draw_punct(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_FUZZY => draw_fuzzy(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_CORRECTION => draw_correction(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_THEME_PREVIEW => draw_theme_preview(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_THEME_PRESET => draw_theme_preset(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_CUSTOM_COLORS => draw_custom_colors(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_CANDIDATE_LAYOUT => draw_candidate_layout(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_CANDIDATE_LOOK => draw_candidate_look(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_CANDIDATE_CONTENT => draw_candidate_content(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_CANDIDATE_SPACING => draw_candidate_spacing(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_STATUS => draw_status(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_SKIN => draw_skin(app, mem, cx, cy0 - app.scroll, cw),
-            i if i == PAGE_DICT => draw_dict(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_SKIN_PACK => draw_skin_pack(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_DICT_STATS => draw_dict_stats(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_DICT_UPDATE => draw_dict_update(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_USER_DICT => draw_user_dict(app, mem, cx, cy0 - app.scroll, cw),
-            i if i == PAGE_DICT_EXT => draw_dict_ext(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_DICT_IMPORT => draw_dict_import(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_CELL_DICTS => draw_cell_dicts(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_PHRASES => draw_phrases(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_SHORTCUTS => draw_shortcuts(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_STATS => draw_stats(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_MAINTENANCE => draw_maintenance(app, mem, cx, cy0 - app.scroll, cw),
-            i if i == PAGE_UPDATE_ABOUT => draw_update_about(app, mem, cx, cy0 - app.scroll, cw),
-            i if i == PAGE_PRIVACY => draw_privacy(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_BACKUP => draw_backup(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_UPDATE => draw_update(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_ABOUT => draw_about(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_CLOUD => draw_cloud(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_SYNC => draw_sync(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_PRIVACY => draw_privacy_mode(app, mem, cx, cy0 - app.scroll, cw),
             _ => draw_input(app, mem, cx, cy0 - app.scroll, cw),
         };
         // 注意：绘制时已经减去了 scroll，所以这里要先加回来才是真正的内容高度。
@@ -4158,7 +4339,7 @@ fn draw_input(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let y0 = page_header(app, dc, x0, y0, w);
     let mut col = app.column(x0, y0, w);
 
-    // 单栏纵向阅读：方案与候选 → 输入模式 → 候选来源 → 学习与快捷。
+    // 输入方案：只保留方案与每页候选数，输入模式已独立成页。
     let (x, cy0, col_w) = col.next(app.card_h(2));
     let cy = app.card(dc, x, cy0, col_w, app.card_h(2), "输入方案与候选", "");
     let schema_name = app
@@ -4183,6 +4364,13 @@ fn draw_input(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         " 个",
     );
 
+    col.bottom() + app.s(16)
+}
+
+/// 输入模式：全半角、中英标点、默认中英与按应用记忆。
+fn draw_input_mode(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
     let mode = app.card_h(4);
     let (x, cy0, col_w) = col.next(mode);
     let cy = app.card(dc, x, cy0, col_w, mode, "输入模式", "");
@@ -4208,12 +4396,11 @@ fn draw_input(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         "中英状态按应用记忆", "关闭后所有应用统一",
         Id::SwitchPerApp, app.cfg.input.per_app_mode,
     );
-
     col.bottom() + app.s(16)
 }
 
-/// 候选与学习：候选来源、词语联想、自学习与快捷输入。
-fn draw_input_assist(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+/// 候选来源：Emoji、英文单词与自定义短语。
+fn draw_candidate_source(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let y0 = page_header(app, dc, x0, y0, w);
     let mut col = app.column(x0, y0, w);
 
@@ -4232,27 +4419,13 @@ fn draw_input_assist(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     {
         app.row_toggle(dc, lx, cy + app.s(ROW_H) * i as i32, inner, label, desc, id, on);
     }
+    col.bottom() + app.s(16)
+}
 
-    let assist = app.card_h(6);
-    let (x, cy0, col_w) = col.next(assist);
-    let cy = app.card(dc, x, cy0, col_w, assist, "学习与快捷", "");
-    let inner = col_w - app.s(36);
-    let lx = x + app.s(18);
-    for (i, (label, desc, id, on)) in [
-        ("用户词典自学习", "记住新词与词频", Id::SwitchLearn, app.cfg.input.enable_user_dict),
-        ("隐私模式", "不记录学习与词频", Id::SwitchPrivate, app.cfg.input.private_mode),
-        ("词语联想", "上屏后提示下一个词", Id::SwitchAssoc, app.cfg.input.enable_assoc),
-        ("长句预测", "用前两次上屏预测下一词", Id::SwitchPredict, app.cfg.input.enable_sentence_predict),
-        ("长句纠错", "重复按键 / 英文尾缀受控纠错", Id::SwitchCorrection, app.cfg.input.enable_correction),
-        ("快捷输入", "rq / sj / v 算式", Id::SwitchQuick, app.cfg.input.enable_quick_input),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        app.row_toggle(dc, lx, cy + app.s(ROW_H) * i as i32, inner, label, desc, id, on);
-    }
-
-    // 场景热词：本地热词 + 内置场景词 + 可选云端下发
+/// 热词与场景：本地/场景热词开关与当前场景。
+fn draw_hotwords(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
     let hot_h = app.card_h(2);
     let (x, cy0, col_w) = col.next(hot_h);
     let cy = app.card(dc, x, cy0, col_w, hot_h, "热词与场景", "本地热词表按前缀匹配，场景词按当前场景启用");
@@ -4278,12 +4451,53 @@ fn draw_input_assist(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         Id::SceneCombo,
         &scene_text(app),
     );
+    col.bottom() + app.s(16)
+}
 
+/// 学习与联想：自学习、词语联想与长句预测。
+fn draw_learning(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
+    let assist = app.card_h(3);
+    let (x, cy0, col_w) = col.next(assist);
+    let cy = app.card(dc, x, cy0, col_w, assist, "学习与联想", "");
+    let inner = col_w - app.s(36);
+    let lx = x + app.s(18);
+    for (i, (label, desc, id, on)) in [
+        ("用户词典自学习", "记住新词与词频", Id::SwitchLearn, app.cfg.input.enable_user_dict),
+        ("词语联想", "上屏后提示下一个词", Id::SwitchAssoc, app.cfg.input.enable_assoc),
+        ("长句预测", "用前两次上屏预测下一词", Id::SwitchPredict, app.cfg.input.enable_sentence_predict),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.row_toggle(dc, lx, cy + app.s(ROW_H) * i as i32, inner, label, desc, id, on);
+    }
+    col.bottom() + app.s(16)
+}
+
+/// 快捷输入：rq / sj / v 算式等。
+fn draw_quick_input(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
+    let h = app.card_h(1);
+    let (x, cy0, col_w) = col.next(h);
+    let cy = app.card(dc, x, cy0, col_w, h, "快捷输入", "");
+    let inner = col_w - app.s(36);
+    app.row_toggle(
+        dc,
+        x + app.s(18),
+        cy,
+        inner,
+        "快捷输入",
+        "rq / sj / v 算式",
+        Id::SwitchQuick,
+        app.cfg.input.enable_quick_input,
+    );
     col.bottom() + app.s(16)
 }
 
 fn draw_keys(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
-    let t = app.theme.clone();
     let y0 = page_header(app, dc, x0, y0, w);
     let mut col = app.column(x0, y0, w);
 
@@ -4301,8 +4515,14 @@ fn draw_keys(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     for (i, (label, desc, id, shown)) in rows.into_iter().enumerate() {
         app.row_combo(dc, lx, cy + app.s(ROW_H) * i as i32, inner, label, desc, id, &shown);
     }
+    col.bottom() + app.s(16)
+}
 
-    // 自定义标点：列表 + 两个输入框 + 添加/删除。两条输入行比硬塞一行好读。
+/// 自定义标点：列表 + 输入框 + 添加/删除。
+fn draw_punct(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let t = app.theme.clone();
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
     let punct_inner = app.s(160 + 12 + 32 + 10 + 34);
     let punct_h = app.card_h_inner(punct_inner);
     let (x, cy0, col_w) = col.next(punct_h);
@@ -4338,8 +4558,13 @@ fn draw_keys(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         };
         text(dc, hr, "选中列表中的一项后可删除", app.font_small, t.text3, DT_LEFT, true);
     }
+    col.bottom() + app.s(16)
+}
 
-    // 模糊音：追加到当前方案的 speller/algebra（不替换原规则），开启后需要重建索引
+/// 模糊音：追加到当前方案的 speller/algebra（不替换原规则），开启后需要重建索引。
+fn draw_fuzzy(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
     let fuzzy_opts = xunyin_rime::config::FUZZY_OPTIONS;
     let fuzzy_rows = (fuzzy_opts.len() as i32 + 2) / 3;
     let chip_h = app.s(46);
@@ -4361,25 +4586,51 @@ fn draw_keys(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         let desc = if rules.len() > 1 { "双向模糊" } else { "单向模糊" };
         app.fuzzy_chip(dc, Id::Fuzzy(i), r, label, desc, on);
     }
+    col.bottom() + app.s(16)
+}
 
+/// 拼写纠错：重复按键与英文尾缀的受控纠错。
+fn draw_correction(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
+    let h = app.card_h(1);
+    let (x, cy0, col_w) = col.next(h);
+    let cy = app.card(dc, x, cy0, col_w, h, "拼写纠错", "如 shagn → shang、niiihao → nihao");
+    let inner = col_w - app.s(36);
+    app.row_toggle(
+        dc,
+        x + app.s(18),
+        cy,
+        inner,
+        "长句纠错",
+        "重复按键 / 英文尾缀受控纠错",
+        Id::SwitchCorrection,
+        app.cfg.input.enable_correction,
+    );
     col.bottom() + app.s(16)
 }
 
 
-fn draw_appearance(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+/// 候选窗预览：只负责实时预览当前主题与候选窗样式。
+fn draw_theme_preview(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let y0 = page_header(app, dc, x0, y0, w);
     let mut col = app.column(x0, y0, w);
 
-    // 单栏：预览 → 主题预设 → 逐项配色。
     let preview_h = app.card_h_inner(app.s(186));
     let (x, cy0, col_w) = col.next(preview_h);
-    let cy = app.card(dc, x, cy0, col_w, preview_h, "候选窗预览", "跟随下面的设置实时变化");
+    let cy = app.card(dc, x, cy0, col_w, preview_h, "候选窗预览", "跟随主题、配色与候选窗设置实时变化");
     let pr = RECT { left: x + app.s(18), top: cy, right: x + col_w - app.s(18), bottom: cy + app.s(186) };
     app.draw_candidate_preview(dc, pr);
+    col.bottom() + app.s(16)
+}
 
+/// 主题预设：浅色/深色/护眼与配色文件导入导出。
+fn draw_theme_preset(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
     let preset_h = app.card_h_inner(app.s(34 + 8 + 34));
     let (x, cy0, col_w) = col.next(preset_h);
-    let cy = app.card(dc, x, cy0, col_w, preset_h, "主题与配色", "");
+    let cy = app.card(dc, x, cy0, col_w, preset_h, "主题预设", "配色文件只包含主题颜色");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
     let presets = app.btn_strip(lx, cy, inner, 3, 34, 168);
@@ -4389,7 +4640,13 @@ fn draw_appearance(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let files = app.btn_strip(lx, cy + app.s(42), inner, 2, 34, 184);
     app.button(dc, Id::SkinExport, files[0], "导出配色文件…", false);
     app.button(dc, Id::SkinImport, files[1], "导入配色文件…", false);
+    col.bottom() + app.s(16)
+}
 
+/// 自定义颜色：逐项配色。
+fn draw_custom_colors(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
     let color_h = app.card_h_inner(app.s(40 * 7));
     let (x, cy0, col_w) = col.next(color_h);
     let cy = app.card(dc, x, cy0, col_w, color_h, "自定义颜色", "点色块或「选择…」调色");
@@ -4427,15 +4684,14 @@ fn draw_appearance(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         app.button(dc, Id::ColorPick(i), br, "选择…", false);
         fy += app.s(40);
     }
-
     col.bottom() + app.s(16)
 }
 
-fn draw_candidate(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+/// 候选窗布局：排列方向、跟随位置与字体。
+fn draw_candidate_layout(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let y0 = page_header(app, dc, x0, y0, w);
     let mut col = app.column(x0, y0, w);
 
-    // 单栏：布局与字体 → 文字与外观 → 显示内容 → 内边距与间距。
     let layout_h = app.card_h(3);
     let (x, cy0, col_w) = col.next(layout_h);
     let cy = app.card(dc, x, cy0, col_w, layout_h, "布局与字体", "");
@@ -4457,7 +4713,13 @@ fn draw_candidate(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         "字体", "候选文字使用的字体",
         Id::FontCombo, &shown,
     );
+    col.bottom() + app.s(16)
+}
 
+/// 候选窗外观：字号、不透明度与圆角。
+fn draw_candidate_look(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
     let text_h = app.card_h(3);
     let (x, cy0, col_w) = col.next(text_h);
     let cy = app.card(dc, x, cy0, col_w, text_h, "文字与外观", "");
@@ -4466,7 +4728,13 @@ fn draw_candidate(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     app.row_slider(dc, lx, cy, inner, "字号", "单位 pt，随 DPI 缩放", Id::FontSize, app.cfg.appearance.font_size as i32, 9, 26, " pt");
     app.row_slider(dc, lx, cy + app.s(ROW_H), inner, "不透明度", "100% 为完全不透明", Id::Opacity, app.cfg.appearance.opacity as i32, 30, 100, " %");
     app.row_slider(dc, lx, cy + app.s(ROW_H) * 2, inner, "圆角", "0 为直角", Id::CornerRadius, app.cfg.appearance.corner_radius as i32, 0, 24, " px");
+    col.bottom() + app.s(16)
+}
 
+/// 候选窗显示内容：序号与注释开关。
+fn draw_candidate_content(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
     let show_h = app.card_h(2);
     let (x, cy0, col_w) = col.next(show_h);
     let cy = app.card(dc, x, cy0, col_w, show_h, "显示内容", "");
@@ -4474,7 +4742,13 @@ fn draw_candidate(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let lx = x + app.s(18);
     app.row_toggle(dc, lx, cy, inner, "显示候选序号", "1. 2. 3. …", Id::SwitchIndex, app.cfg.appearance.show_index);
     app.row_toggle(dc, lx, cy + app.s(ROW_H), inner, "显示候选注释", "拼音或来源提示", Id::SwitchComment, app.cfg.appearance.show_comment);
+    col.bottom() + app.s(16)
+}
 
+/// 候选窗间距：内边距、最小宽度与横排间距。
+fn draw_candidate_spacing(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
     let space_h = app.card_h(4);
     let (x, cy0, col_w) = col.next(space_h);
     let cy = app.card(dc, x, cy0, col_w, space_h, "内边距与间距", "数值按显示器 DPI 缩放");
@@ -4484,7 +4758,6 @@ fn draw_candidate(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     app.row_slider(dc, lx, cy + app.s(ROW_H), inner, "上下内边距", "", Id::PadY, app.cfg.appearance.cand_pad_y as i32, 0, 16, " px");
     app.row_slider(dc, lx, cy + app.s(ROW_H) * 2, inner, "最小宽度", "", Id::MinWidth, app.cfg.appearance.cand_min_width as i32, 60, 300, " px");
     app.row_slider(dc, lx, cy + app.s(ROW_H) * 3, inner, "横排间距", "仅横排排列时生效", Id::CandGap, app.cfg.appearance.cand_gap as i32, 0, 48, " px");
-
     col.bottom() + app.s(16)
 }
 
@@ -4504,17 +4777,17 @@ fn draw_status(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     col.bottom() + app.s(16)
 }
 
-/// 皮肤中心：界面资源缩略图与皮肤包导入导出。
+/// 皮肤资源：界面资源缩略图与资源格式说明。
 fn draw_skin(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let t = app.theme.clone();
     let y0 = page_header(app, dc, x0, y0, w);
     let mut col = app.column(x0, y0, w);
 
-    // 皮肤中心：6 列缩略图（11 份资源 = 2 行），下面一排操作。
-    let skin_inner = app.s(2 * 96 + 8 + 12 + 34);
+    // 6 列缩略图（11 份资源 = 2 行）
+    let skin_inner = app.s(2 * 96 + 8);
     let skin_h = app.card_h_inner(skin_inner);
     let (x, sy, col_w) = col.next(skin_h);
-    let cy = app.card(dc, x, sy, col_w, skin_h, "皮肤中心", "点击资源导出到皮肤目录");
+    let cy = app.card(dc, x, sy, col_w, skin_h, "资源缩略图", "点击资源导出到皮肤目录");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
     let cols_n = 6;
@@ -4574,14 +4847,7 @@ fn draw_skin(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         }
         app.hits.push(Hit { id: Id::SkinItem(i), rect: cell });
     }
-    let by = cy + app.s(2 * 96 + 8 + 12);
-    let actions = app.btn_row(lx, by, inner, 4, 34);
-    app.button(dc, Id::SkinPackExport, actions[0], "导出皮肤包…", false);
-    app.button(dc, Id::SkinPackImport, actions[1], "导入皮肤包…", false);
-    app.button(dc, Id::SkinRestore, actions[2], "恢复内置皮肤", false);
-    app.button(dc, Id::OpenSkins, actions[3], "打开皮肤目录", false);
-
-    // 皮肤资源说明（点击资源卡片会导出到皮肤目录）：放在皮肤中心之后，作为阅读注释
+    // 资源格式说明（点击资源卡片会导出到皮肤目录）
     let help_h = app.card_h_inner(app.s(84));
     let (x, cy0, col_w) = col.next(help_h);
     let cy = app.card(dc, x, cy0, col_w, help_h, "皮肤资源", "点任意一项导出并打开文件");
@@ -4589,7 +4855,7 @@ fn draw_skin(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let lines = [
         "资源是 *.bin：8 字节头 + BGRA 像素。",
         "图标只用 alpha 通道，按主题色着色。",
-        "改完点「维护与备份 → 重载配置」即时生效。",
+        "改完点「维护操作 → 重载配置」即时生效。",
     ];
     for (i, line) in lines.iter().enumerate() {
         unsafe {
@@ -4608,12 +4874,28 @@ fn draw_skin(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     col.bottom() + app.s(16)
 }
 
-fn draw_dict(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+/// 皮肤包管理：皮肤包导入导出、恢复内置皮肤与打开皮肤目录。
+fn draw_skin_pack(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
+    let h = app.card_h_inner(app.s(34));
+    let (x, cy0, col_w) = col.next(h);
+    let cy = app.card(dc, x, cy0, col_w, h, "皮肤包", "导入导出皮肤包，或一键恢复内置皮肤");
+    let inner = col_w - app.s(36);
+    let actions = app.btn_row(x + app.s(18), cy, inner, 4, 34);
+    app.button(dc, Id::SkinPackExport, actions[0], "导出皮肤包…", false);
+    app.button(dc, Id::SkinPackImport, actions[1], "导入皮肤包…", false);
+    app.button(dc, Id::SkinRestore, actions[2], "恢复内置皮肤", false);
+    app.button(dc, Id::OpenSkins, actions[3], "打开皮肤目录", false);
+    col.bottom() + app.s(16)
+}
+
+/// 词库概览：自定义短语、词库数据与用户词典统计。
+fn draw_dict_stats(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let t = app.theme.clone();
     let y0 = page_header(app, dc, x0, y0, w);
     let mut col = app.column(x0, y0, w);
 
-    // 单栏：统计 → 上游更新 → 用户词库 → 导入词库 → 细胞词库
     let stats_h = app.card_h_inner(app.s(64));
     let (x, cy0, col_w) = col.next(stats_h);
     let cy = app.card(dc, x, cy0, col_w, stats_h, "词库统计", "");
@@ -4650,8 +4932,14 @@ fn draw_dict(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
             text(dc, vr, v, app.font_bold, t.text, DT_LEFT, true);
         }
     }
+    col.bottom() + app.s(16)
+}
 
-    // 上游词库更新：一颗按钮走完（下载→校验→部署），校验不过不动本机词库；另留回滚
+/// 上游词库更新：下载→校验→部署，另留回滚。
+fn draw_dict_update(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let t = app.theme.clone();
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
     let up_h = app.card_h_inner(app.s(24 + 10 + 34));
     let (x, cy0, col_w) = col.next(up_h);
     let cy = app.card(dc, x, cy0, col_w, up_h, "上游词库更新", "");
@@ -4733,8 +5021,8 @@ fn draw_user_dict(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     col.bottom() + app.s(16)
 }
 
-/// 导入与扩展：导入 txt / 搜狗词库、导出与细胞词库。
-fn draw_dict_ext(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+/// 导入词库：导入 txt / 搜狗词库与导出词库。
+fn draw_dict_import(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let t = app.theme.clone();
     let y0 = page_header(app, dc, x0, y0, w);
     let mut col = app.column(x0, y0, w);
@@ -4763,8 +5051,13 @@ fn draw_dict_ext(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
             true,
         );
     }
+    col.bottom() + app.s(16)
+}
 
-    // 细胞词库：整行 6 列（26 项 = 5 行），比挤在半栏里少滚一屏
+/// 细胞词库：按专业领域勾选细胞词库并应用重建索引。
+fn draw_cell_dicts(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
     let cell_cols = 6i32;
     let rows = ((app.cells.len() as i32 + cell_cols - 1) / cell_cols).max(1);
     let cell_h = app.card_h_inner(app.s(rows * 28 + 8 + 34));
@@ -5064,12 +5357,11 @@ fn draw_stats(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     col.bottom() + app.s(16)
 }
 
-/// 维护与备份：目录、恢复默认、诊断包与配置备份。
+/// 维护操作：目录、清空日志、恢复默认、重载配置与重新部署。
 fn draw_maintenance(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let y0 = page_header(app, dc, x0, y0, w);
     let mut col = app.column(x0, y0, w);
 
-    // 单栏：维护 → 备份与诊断
     let mcols = if w >= app.s(360) { 4 } else { 2 };
     let mrows = (7 + mcols - 1) / mcols;
     let mh = app.card_h_inner(app.s(mrows * 42 - 8));
@@ -5100,7 +5392,13 @@ fn draw_maintenance(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
             app.button(dc, *id, r, label, false);
         }
     }
+    col.bottom() + app.s(16)
+}
 
+/// 备份与诊断：导出诊断包、导入导出全部设置与恢复内置皮肤。
+fn draw_backup(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
     let dh = app.card_h_inner(app.s(34));
     let (x, cy0, col_w) = col.next(dh);
     let cy = app.card(dc, x, cy0, col_w, dh, "备份与诊断", "导出诊断包与设置 · 恢复皮肤");
@@ -5121,13 +5419,11 @@ fn draw_maintenance(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     col.bottom() + app.s(16)
 }
 
-/// 更新与关于：检查新版本、下载安装与引擎版本。
-fn draw_update_about(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
-    let t = app.theme.clone();
+/// 应用更新：检查新版本、打开下载页与下载安装。
+fn draw_update(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let y0 = page_header(app, dc, x0, y0, w);
     let mut col = app.column(x0, y0, w);
 
-    // 更新
     let uh = app.card_h_inner(app.s(34));
     let (x, cy0, col_w) = col.next(uh);
     let cy = app.card(dc, x, cy0, col_w, uh, "更新", "检查新版本 · 下载安装");
@@ -5136,8 +5432,14 @@ fn draw_update_about(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     app.button(dc, Id::UpdateCheck, btns[0], "检查更新", true);
     app.button(dc, Id::Update, btns[1], "打开下载页", false);
     app.button(dc, Id::UpdateInstall, btns[2], "下载并安装", false);
+    col.bottom() + app.s(16)
+}
 
-    // 关于：版本、输入引擎与许可
+/// 关于与许可：版本、输入引擎与许可。
+fn draw_about(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let t = app.theme.clone();
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
     let ah = app.card_h_inner(app.s(46));
     let (x, ay, col_w) = col.next(ah);
     let cy = app.card(dc, x, ay, col_w, ah, "关于", "版本与开源组件");
@@ -5163,13 +5465,12 @@ fn draw_update_about(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     col.bottom() + app.s(16)
 }
 
-/// 同步与隐私：云端热词、端到端加密同步；所有云端能力默认关闭。
-fn draw_privacy(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+/// 云端热词：云端能力开关与手动拉取云端热词；默认关闭。
+fn draw_cloud(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let t = app.theme.clone();
     let y0 = page_header(app, dc, x0, y0, w);
     let mut col = app.column(x0, y0, w);
 
-    // 云端热词
     let cloud_h = app.card_h_inner(app.s(96 + 40 + 8 + 20));
     let (x, cy0, col_w) = col.next(cloud_h);
     let cy = app.card(dc, x, cy0, col_w, cloud_h, "云端热词", "仅 HTTPS · 手动触发 · 不上传本地数据");
@@ -5206,9 +5507,15 @@ fn draw_privacy(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         let hr = RECT { left: lx, top: fy + app.s(36), right: lx + inner, bottom: fy + app.s(56) };
         text(dc, hr, "支持 TAB 文本与 JSON 数组；只允许 HTTPS，不跟随降级到 HTTP 的重定向", app.font_small, t.text3, DT_LEFT, true);
     }
+    col.bottom() + app.s(16)
+}
 
-    // 端到端加密同步
-    let sync_h = app.card_h_inner(app.s(ROW_H + 8 + 32 + 8 + 32 + 8 + 34 + 8 + 20));
+/// 加密同步：端到端加密同步目录、设备名称与口令。
+fn draw_sync(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let t = app.theme.clone();
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
+    let sync_h = app.card_h_inner(app.s(ROW_H + 8 + 32 + 8 + 32 + 8 + 32 + 8 + 34 + 8 + 20));
     let (x, cy0, col_w) = col.next(sync_h);
     let cy = app.card(dc, x, cy0, col_w, sync_h, "加密同步", "同步配置、自定义短语、热词表与联想词");
     let inner = col_w - app.s(36);
@@ -5228,6 +5535,10 @@ fn draw_privacy(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let dir_view = app.sync_dir.clone();
     app.text_field(dc, Id::SyncDir, dr, &dir_view, "同步目录（留空 = 用户数据目录\\sync）");
     let fy = fy + app.s(40);
+    let nr = RECT { left: lx, top: fy, right: lx + inner, bottom: fy + app.s(32) };
+    let dev_view = app.sync_device.clone();
+    app.text_field(dc, Id::SyncDevice, nr, &dev_view, "设备名称（可选，留空用本机名）");
+    let fy = fy + app.s(40);
     let pr = RECT { left: lx, top: fy, right: lx + inner, bottom: fy + app.s(32) };
     let pass_view = if app.sync_pass.is_empty() {
         String::new()
@@ -5244,6 +5555,27 @@ fn draw_privacy(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         text(dc, hr, "AES-256-GCM 端到端加密 · PBKDF2-HMAC-SHA256（口令不离开本机）", app.font_small, t.text3, DT_LEFT, true);
     }
 
+    col.bottom() + app.s(16)
+}
+
+/// 隐私模式：不记录学习与词频。
+fn draw_privacy_mode(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
+    let h = app.card_h(1);
+    let (x, cy0, col_w) = col.next(h);
+    let cy = app.card(dc, x, cy0, col_w, h, "隐私模式", "开启后不记录新词、词频与联想学习");
+    let inner = col_w - app.s(36);
+    app.row_toggle(
+        dc,
+        x + app.s(18),
+        cy,
+        inner,
+        "隐私模式",
+        "不记录学习与词频",
+        Id::SwitchPrivate,
+        app.cfg.input.private_mode,
+    );
     col.bottom() + app.s(16)
 }
 #[cfg(test)]

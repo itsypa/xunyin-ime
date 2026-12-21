@@ -157,7 +157,7 @@ pub fn build_bundle(cfg: &XunyinConfig, user_dir: &std::path::Path) -> SyncBundl
 pub fn push(passphrase: &str) -> Result<String, String> {
     let cfg = config::load_config();
     if !cfg.sync.enabled {
-        return Err("加密同步未启用（设置中心 → 同步与隐私）".into());
+        return Err("加密同步未启用（设置中心 → 同步与隐私 → 加密同步）".into());
     }
     let user_dir = config::user_data_dir();
     let bundle = build_bundle(&cfg, &user_dir);
@@ -185,7 +185,7 @@ pub fn push(passphrase: &str) -> Result<String, String> {
 pub fn pull(passphrase: &str) -> Result<String, String> {
     let local = config::load_config();
     if !local.sync.enabled {
-        return Err("加密同步未启用（设置中心 → 同步与隐私）".into());
+        return Err("加密同步未启用（设置中心 → 同步与隐私 → 加密同步）".into());
     }
     let file = sync_file(&local);
     if std::fs::metadata(&file).map(|m| m.len() as usize).unwrap_or(0) > MAX_BUNDLE_BYTES {
