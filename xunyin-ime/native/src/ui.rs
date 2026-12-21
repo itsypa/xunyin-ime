@@ -45,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 // 圆角、字号、间距只留这几档 —— 参照水杉输入法设置页的做法：**不再到处写
 // 12px / 10px / 13.5px 之类的中间值**，否则各页看起来就不是一套东西。
 /// 卡片圆角
-const R_CARD: i32 = 10;
+const R_CARD: i32 = 12;
 /// 控件圆角（下拉、按钮、输入框、分段）
 const R_CTRL: i32 = 8;
 /// 小控件/列表行圆角
@@ -58,25 +58,29 @@ const FS_SECTION: i32 = 16;
 const FS_BODY: i32 = 14;
 const FS_CAPTION: i32 = 12;
 
-// 纵向节奏也收成几档：卡片标题 42、每个设置行 46、卡片底部留白 10。
+// 纵向节奏也收成几档：卡片标题 48、每个设置行 48、卡片底部留白 12。
 // 所有卡片高度都由 `card_h(行数)` 算出来，不再一页手写一串 92/226/330 ——
 // 那样改一项就要跟着调数字，很容易出现"卡片比内容矮 4px、控件压到描边上"。
 /// 卡片标题区（含上下留白）
-const CARD_TITLE_H: i32 = 44;
+const CARD_TITLE_H: i32 = 48;
 /// 一个设置行（标签 + 右侧控件）
 const ROW_H: i32 = 48;
 /// 卡片底部留白
 const CARD_PAD_B: i32 = 12;
 /// 右侧控件统一宽度（下拉、分段、开关列）
-const CTRL_W: i32 = 168;
+const CTRL_W: i32 = 176;
 /// 控件高度
 const CTRL_H: i32 = 32;
 /// 侧栏宽
 const SIDE_W: i32 = 228;
+/// 内容区单栏最大宽度（与侧栏共同决定窗口观感）
+const CONTENT_MAX_W: i32 = 780;
+/// 内容区左右最小边距
+const CONTENT_PAD_X: i32 = 28;
 /// 页面标题 + 一句说明的总高
-const PAGE_HEAD_H: i32 = 76;
-/// 两栏间距
-const COL_GAP: i32 = 18;
+const PAGE_HEAD_H: i32 = 84;
+/// 卡片之间/卡片底部的纵向间距
+const CARD_GAP: i32 = 18;
 
 /// 主题令牌（亮色/深色由 theme_from 生成）。
 #[derive(Clone)]
@@ -117,83 +121,57 @@ struct Theme {
     dark: bool,
 }
 
-/// 两栏流式卡片布局：每张卡片放进**当前较矮**的那一栏。
+/// 内容区单栏几何：在 `region_left..region_right` 内居中，宽度封顶
+/// `max_w`，两侧至少留 `min_pad`。窗口变窄时自然收缩成一栏流式内容。
 ///
-/// 以前页面是手工左栏 4 张、右栏 4 张，结果两栏差出几百像素：一栏早早到底、
-/// 另一栏还要滚很久（实测最差 735px），既难看又要多滚。
-struct Cols {
-    x: [i32; 2],
-    y: [i32; 2],
-    w: i32,
-    gap: i32,
-    /// 宽窗两栏、窄窗单栏。窗口缩到最小（内容区约 670 逻辑像素）时，
-    /// 两栏每张卡只剩 330 宽 —— 标签和右侧控件会挤在一起，所以直接单栏。
-    single: bool,
+/// 返回 (x, w)。纯函数，便于测试「宽窗封顶居中、窄窗贴边收缩」。
+fn single_column_geom(region_left: i32, region_right: i32, max_w: i32, min_pad: i32) -> (i32, i32) {
+    let inner_left = region_left + min_pad;
+    let inner_right = region_right - min_pad;
+    let avail = (inner_right - inner_left).max(1);
+    let w = avail.min(max_w);
+    (inner_left + (avail - w) / 2, w)
 }
 
-impl Cols {
-    fn new(x: i32, y0: i32, w: i32, gap: i32, single: bool) -> Self {
-        let col_w = if single { w } else { (w - gap) / 2 };
-        Cols {
-            x: [x, x + col_w + gap],
-            y: [y0, y0],
-            w: col_w,
-            gap,
-            single,
-        }
+/// 单栏卡片流式布局：卡片按调用顺序自上而下排，阅读动线唯一。
+struct Column {
+    x: i32,
+    y: i32,
+    w: i32,
+    gap: i32,
+}
+
+impl Column {
+    fn new(x: i32, y: i32, w: i32, gap: i32) -> Self {
+        Column { x, y, w, gap }
     }
-    /// 指定放到哪一栏（需要固定阅读顺序时用，自动配平会打乱卡片的先后）。
-    /// 单栏模式下忽略栏号、按调用顺序往下排。
-    fn put(&mut self, col: usize, h: i32) -> (i32, i32, i32) {
-        let col = if self.single { 0 } else { col };
-        let p = (self.x[col], self.y[col], self.w);
-        self.y[col] += h + self.gap;
+    /// 取下一张卡片的矩形参数 (x, y, w)，并把游标推进 `h + gap`。
+    fn next(&mut self, h: i32) -> (i32, i32, i32) {
+        let p = (self.x, self.y, self.w);
+        self.y += h + self.gap;
         p
     }
     fn bottom(&self) -> i32 {
-        if self.single {
-            self.y[0] - self.gap
-        } else {
-            self.y[0].max(self.y[1]) - self.gap
-        }
+        self.y - self.gap
     }
 }
 
-/// 两栏卡片分配（保留给未来需要"自动配平"的页面；当前各页都用 Cols::put
-/// 手工分栏，阅读顺序更可控）。
-#[allow(dead_code)]
-fn balance(hs: &[i32], x0: i32, y0: i32, w: i32, gap: i32) -> Vec<(i32, i32, i32)> {
-    // 窗口窄了就退回**单栏**：两栏各自只剩三百来像素时，标签和右侧控件会挤在一起
-    // （水杉输入法干脆固定单栏 + 最大宽度，就是这个道理）。这里保留宽屏两栏，
-    // 但保证窄窗不会烂掉。
-    if w < 880 {
-        let mut y = y0;
-        let mut out = Vec::with_capacity(hs.len());
-        for h in hs {
-            out.push((x0, y, w));
-            y += h + gap;
+/// 侧栏导航内容的总高度（不含顶部品牌区与底部页脚）。
+/// 导航按“组标题 20 + 条目 30，组间留 10”纵向排布。
+fn nav_content_h(app: &App) -> i32 {
+    let mut h = 0;
+    let mut last_group = "";
+    for page in PAGES.iter() {
+        if page.group != last_group {
+            if !last_group.is_empty() {
+                h += app.s(10);
+            }
+            h += app.s(20);
+            last_group = page.group;
         }
-        return out;
+        h += app.s(30);
     }
-    let col_w = (w - gap) / 2;
-    let xs = [x0, x0 + col_w + gap];
-    let mut order: Vec<usize> = (0..hs.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(hs[i]));
-    let mut y = [y0, y0];
-    let mut col_of = vec![0usize; hs.len()];
-    for &i in &order {
-        let c = if y[0] <= y[1] { 0 } else { 1 };
-        col_of[i] = c;
-        y[c] += hs[i] + gap;
-    }
-    let mut cursor = [y0, y0];
-    let mut out = vec![(0, 0, col_w); hs.len()];
-    for (i, h) in hs.iter().enumerate() {
-        let c = col_of[i];
-        out[i] = (xs[c], cursor[c], col_w);
-        cursor[c] += h + gap;
-    }
-    out
+    h
 }
 
 /// 在资源管理器里定位到某个文件（explorer /select,<path>）。
@@ -204,7 +182,8 @@ fn reveal_in_explorer(path: &std::path::Path) {
         .spawn();
 }
 
-/// 内容区页头：大标题 + 一句话说明（说明从 PAGES 里取，和侧栏保持同一套文案）。
+/// 内容区页头：强调色圆角图标 + 大标题 + 一句话说明
+/// （说明从 PAGES 里取，和侧栏保持同一套文案）。
 /// 返回卡片起始 y。
 fn page_header(app: &mut App, dc: HDC, x: i32, y: i32, w: i32) -> i32 {
     let t = app.theme.clone();
@@ -212,9 +191,34 @@ fn page_header(app: &mut App, dc: HDC, x: i32, y: i32, w: i32) -> i32 {
     let title = def.title;
     let subtitle = def.subtitle;
     unsafe {
+        let tile = RECT {
+            left: x,
+            top: y,
+            right: x + app.s(46),
+            bottom: y + app.s(46),
+        };
+        if let Some(g) = Gfx::new(dc) {
+            g.fill_round(tile, app.s(12), t.accent_soft);
+        }
+        let (glyph, ifont) = if app.icon_font_ok {
+            (def.icon, app.font_icon)
+        } else {
+            (PAGES_EMOJI[app.page], app.font)
+        };
         text(
             dc,
-            RECT { left: x, top: y, right: x + w, bottom: y + app.s(34) },
+            tile,
+            glyph,
+            ifont,
+            t.accent,
+            DT_CENTER,
+            true,
+        );
+        let tx = x + app.s(60);
+        let tw = w - app.s(60);
+        text(
+            dc,
+            RECT { left: tx, top: y - app.s(2), right: tx + tw, bottom: y + app.s(30) },
             title,
             app.font_title,
             t.text,
@@ -224,7 +228,7 @@ fn page_header(app: &mut App, dc: HDC, x: i32, y: i32, w: i32) -> i32 {
         if !subtitle.is_empty() {
             text_ellipsis(
                 dc,
-                RECT { left: x, top: y + app.s(37), right: x + w, bottom: y + app.s(59) },
+                RECT { left: tx, top: y + app.s(31), right: tx + tw, bottom: y + app.s(53) },
                 subtitle,
                 app.font_small,
                 t.text3,
@@ -434,9 +438,9 @@ enum Focus {
 
 /// 一页设置：图标、标题、一句说明、所属分组。
 ///
-/// 以前只有 4 页，每页塞十来张卡片（"输入设置"一页里同时有方案、按键、标点），
-/// 找一项要来回扫。现在按"输入 / 外观 / 词库 / 其他"四组拆成 8 页，
-/// 每页只放同一类设置；分组名直接画在侧栏里，用户在侧栏就能看出分类。
+/// 侧栏按"输入 / 外观 / 词库 / 效率 / 系统"五组组织，每组只放同一主题的页；
+/// 每页再只放同一类设置，长页面拆开，避免一页塞进十来张卡片。
+/// 侧栏在窗口较矮时可滚动，保证 15 页在小窗口里也能全部到达。
 ///
 /// 口音（模糊音）整页已移除：输入法只认普通话标准读音，不做方言/口音放宽。
 struct PageDef {
@@ -449,18 +453,43 @@ struct PageDef {
 /// 侧栏图标取自 `Segoe Fluent Icons` / `Segoe MDL2 Assets` 的私有区码位，
 /// 每个都在 Win10 的 MDL2 里用 tools/render-glyph.ps1 打过点阵确认。
 /// E765 键盘、E8D4 键帽、E790 调色板、E7F4 显示器、
-/// E8C4 状态条、E8F1 书架、E8A5 文档、E946 圆圈 i。
-const PAGES: [PageDef; 8] = [
-    PageDef { icon: "\u{E765}", title: "常规输入", subtitle: "输入方案、中英模式、候选来源与学习", group: "输入" },
+/// E8C4 状态条、E8F1 书架、E8A5 文档、E946 圆圈 i、E713 齿轮、E896 下载、
+/// E9D9 统计图、E74E 保存、E7C3 页面、E8B7 文档、E70F 画笔。
+const PAGES: [PageDef; 15] = [
+    PageDef { icon: "\u{E765}", title: "常规输入", subtitle: "输入方案、每页候选数与中英输入模式", group: "输入" },
+    PageDef { icon: "\u{E8B7}", title: "候选与学习", subtitle: "候选来源、词语联想、自学习与快捷输入", group: "输入" },
     PageDef { icon: "\u{E8D4}", title: "按键与标点", subtitle: "回车、切换键、拼音分隔符与自定义标点", group: "输入" },
     PageDef { icon: "\u{E790}", title: "主题与配色", subtitle: "候选窗预览、主题预设与逐项配色", group: "外观" },
     PageDef { icon: "\u{E7F4}", title: "候选窗", subtitle: "排列、字体、字号、圆角与内边距", group: "外观" },
-    PageDef { icon: "\u{E8C4}", title: "状态栏与皮肤", subtitle: "右下角状态栏与界面资源文件", group: "外观" },
-    PageDef { icon: "\u{E8F1}", title: "词库管理", subtitle: "词库统计、细胞词库、导入与备份", group: "词库" },
+    PageDef { icon: "\u{E8C4}", title: "状态栏", subtitle: "右下角状态栏的显示与边距", group: "外观" },
+    PageDef { icon: "\u{E70F}", title: "皮肤中心", subtitle: "界面皮肤资源、皮肤包导入导出", group: "外观" },
+    PageDef { icon: "\u{E8F1}", title: "词库管理", subtitle: "词库统计与上游词库更新", group: "词库" },
+    PageDef { icon: "\u{E74E}", title: "用户词库", subtitle: "备份、导出、恢复与清空用户词库", group: "词库" },
+    PageDef { icon: "\u{E7C3}", title: "导入与扩展", subtitle: "导入 txt / 搜狗词库与细胞词库", group: "词库" },
     PageDef { icon: "\u{E8A5}", title: "自定义短语", subtitle: "按编码直达常用词句，添加后立即生效", group: "词库" },
-    PageDef { icon: "\u{E946}", title: "关于与维护", subtitle: "版本、引擎、快捷键、维护与统计", group: "其他" },
+    PageDef { icon: "\u{E765}", title: "快捷键", subtitle: "按键速查与状态栏操作入口", group: "效率" },
+    PageDef { icon: "\u{E9D9}", title: "输入统计", subtitle: "上屏字数、输入速度与使用天数", group: "效率" },
+    PageDef { icon: "\u{E713}", title: "维护与备份", subtitle: "目录、恢复默认、诊断包与配置备份", group: "系统" },
+    PageDef { icon: "\u{E896}", title: "更新与关于", subtitle: "检查新版本、下载安装与引擎版本", group: "系统" },
 ];
-const PAGES_EMOJI: [&str; 8] = ["⌨", "⌨", "🎨", "▣", "▤", "📚", "📝", "ⓘ"];
+const PAGES_EMOJI: [&str; 15] = ["⌨", "📋", "⌨", "🎨", "▣", "▤", "✎", "📚", "💾", "📥", "📝", "⌨", "📊", "🛠", "ℹ"];
+
+// 页面在 PAGES / paint 分派 / 计时器刷新中的下标必须对应同一份定义。
+const PAGE_INPUT: usize = 0;
+const PAGE_INPUT_ASSIST: usize = 1;
+const PAGE_KEYS: usize = 2;
+const PAGE_APPEARANCE: usize = 3;
+const PAGE_CANDIDATE: usize = 4;
+const PAGE_STATUS: usize = 5;
+const PAGE_SKIN: usize = 6;
+const PAGE_DICT: usize = 7;
+const PAGE_USER_DICT: usize = 8;
+const PAGE_DICT_EXT: usize = 9;
+const PAGE_PHRASES: usize = 10;
+const PAGE_SHORTCUTS: usize = 11;
+const PAGE_STATS: usize = 12;
+const PAGE_MAINTENANCE: usize = 13;
+const PAGE_UPDATE_ABOUT: usize = 14;
 
 struct App {
     hwnd: HWND,
@@ -486,6 +515,9 @@ struct App {
     task_kind: u8,
     page: usize,
     scroll: i32,
+    /// 侧栏自己的滚动偏移（页面很多、窗口较矮时用滚轮滚动导航）
+    nav_scroll: i32,
+    nav_max: i32,
     hits: Vec<Hit>,
     hover: Option<Id>,
     pressed: Option<Id>,
@@ -529,8 +561,20 @@ struct App {
     scroll_max: i32,
     /// 本帧画过的卡片矩形（XUNYIN_UI_DUMP 时导出，用于自动检查越界/重叠）
     cards: Vec<RECT>,
+    /// 当前卡片正文区的顶部 y（row 在此之下画行间发丝线）
+    card_body_top: i32,
     /// 最近一次鼠标位置（悬停提示用）
     mouse: POINT,
+    /// 复用的离屏画布：只在窗口尺寸/DPI 变化时重建，避免每帧 CreateCompatibleBitmap
+    mem_dc: HDC,
+    mem_bmp: HBITMAP,
+    mem_old: HGDIOBJ,
+    mem_w: i32,
+    mem_h: i32,
+    /// 调试导出目录（XUNYIN_UI_DUMP，启动时读一次，避免每帧查环境变量）
+    dump_dir: Option<String>,
+    /// 文本光标闪烁相位
+    caret_on: bool,
 }
 
 fn main_of(hwnd: HWND) -> Option<&'static mut App> {
@@ -578,18 +622,47 @@ fn wide(s: &str) -> Vec<u16> {
 // ---------------- GDI+ 绘制助手 ----------------
 
 /// 一次绘制用的 GDI+ 画布（抗锯齿圆角、圆形、描边）。
+///
+/// GDI+ 的 `GpGraphics` 创建成本不低，旧实现每画一个圆角矩形就 `GdipCreateFromHDC`
+/// 一次、离开作用域又删掉——一帧要建/删三十多个。这里按线程缓存最近一次绑定的
+/// HDC：整窗绘制期间 backbuffer 的 HDC 不变，后续所有 `Gfx::new` 都直接复用它。
 struct Gfx {
     g: *mut GpGraphics,
 }
 
+thread_local! {
+    static GFX_CACHE: std::cell::Cell<(isize, *mut GpGraphics)> =
+        const { std::cell::Cell::new((0, std::ptr::null_mut())) };
+}
+
 impl Gfx {
     unsafe fn new(hdc: HDC) -> Option<Self> {
-        let mut g: *mut GpGraphics = std::ptr::null_mut();
-        if GdipCreateFromHDC(hdc, &mut g) != Status(0) || g.is_null() {
-            return None;
-        }
-        let _ = GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-        Some(Self { g })
+        GFX_CACHE.with(|cache| {
+            let (cached_hdc, mut g) = cache.get();
+            if cached_hdc != hdc.0 as isize || g.is_null() {
+                if !g.is_null() {
+                    let _ = GdipDeleteGraphics(g);
+                    g = std::ptr::null_mut();
+                }
+                if GdipCreateFromHDC(hdc, &mut g) != Status(0) || g.is_null() {
+                    cache.set((0, std::ptr::null_mut()));
+                    return None;
+                }
+                let _ = GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+                cache.set((hdc.0 as isize, g));
+            }
+            Some(Self { g })
+        })
+    }
+
+    /// 画布 HDC 即将销毁时调用，避免缓存指向已经释放的绘图表面。
+    unsafe fn clear_cache() {
+        GFX_CACHE.with(|cache| {
+            let (_, g) = cache.replace((0, std::ptr::null_mut()));
+            if !g.is_null() {
+                let _ = GdipDeleteGraphics(g);
+            }
+        });
     }
 
     /// 圆角矩形路径（四个角各一段 90° 弧）。
@@ -667,16 +740,6 @@ impl Gfx {
                 radius * 2,
             );
             let _ = GdipDeleteBrush(brush as *mut _);
-        }
-    }
-}
-
-impl Drop for Gfx {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.g.is_null() {
-                let _ = GdipDeleteGraphics(self.g);
-            }
         }
     }
 }
@@ -777,6 +840,8 @@ impl App {
             backups: Vec::new(),
             page: 0,
             scroll: 0,
+            nav_scroll: 0,
+            nav_max: 0,
             hits: Vec::new(),
             hover: None,
             pressed: None,
@@ -819,7 +884,15 @@ impl App {
             gdiplus: 0,
             scroll_max: 0,
             cards: Vec::new(),
+            card_body_top: 0,
             mouse: POINT { x: 0, y: 0 },
+            mem_dc: HDC::default(),
+            mem_bmp: HBITMAP::default(),
+            mem_old: HGDIOBJ::default(),
+            mem_w: 0,
+            mem_h: 0,
+            dump_dir: std::env::var("XUNYIN_UI_DUMP").ok(),
+            caret_on: true,
         });
         unsafe {
             app.dpi = GetDpiForWindow(hwnd).max(96);
@@ -834,7 +907,7 @@ impl App {
             app.gdiplus = token;
         }
         app.rebuild_fonts();
-        // 调试用：XUNYIN_UI_PAGE=0..7 直接打开指定页（配合 XUNYIN_UI_DUMP 检查布局）
+        // 调试用：XUNYIN_UI_PAGE=0..14 直接打开指定页（配合 XUNYIN_UI_DUMP 检查布局）
         if let Ok(p) = std::env::var("XUNYIN_UI_PAGE") {
             if let Ok(n) = p.trim().parse::<usize>() {
                 app.page = n.min(PAGES.len() - 1);
@@ -965,13 +1038,26 @@ impl App {
         }
         // 与 card_h() 的 CARD_TITLE_H 对齐；这里以前写死 14/24，150% 缩放下
         // 会比卡片高度少 17px，第一行贴着标题。
-        y + self.s(CARD_TITLE_H)
+        let body_top = y + self.s(CARD_TITLE_H);
+        self.card_body_top = body_top;
+        body_top
     }
 
     /// 行标签（左） + 右侧控件；返回行高。
     fn row(&mut self, dc: HDC, x: i32, y: i32, w: i32, label: &str, desc: &str) -> RECT {
         let t = self.theme.clone();
         unsafe {
+            // 同一张卡片里相邻两行之间用发丝线隔开：单栏后行很宽，
+            // 没有分隔线时标签和控件会"飘"成一片。
+            if y > self.card_body_top {
+                if let Some(g) = Gfx::new(dc) {
+                    g.fill_round(
+                        RECT { left: x, top: y, right: x + w, bottom: y + 1 },
+                        0,
+                        t.divider,
+                    );
+                }
+            }
             if desc.is_empty() {
                 // 只有标签时垂直居中，整行看起来不会偏上
                 let lr = RECT { left: x, top: y, right: x + w / 2, bottom: y + self.s(ROW_H) };
@@ -1060,6 +1146,16 @@ impl App {
                 };
                 g.fill_round(r, R_CTRL, track_bg);
                 for (i, _) in options.iter().enumerate() {
+                    let sub = match id {
+                        Id::SegFull => Id::ComboItem(100 + i),
+                        Id::SegPunct => Id::ComboItem(200 + i),
+                        Id::SegAscii => Id::ComboItem(300 + i),
+                        Id::SegLayout => Id::ComboItem(400 + i),
+                        Id::SegFollow => Id::ComboItem(500 + i),
+                        _ => id,
+                    };
+                    let hot = self.hover == Some(sub);
+                    let down = self.pressed == Some(sub);
                     if i == sel {
                         let sr = RECT {
                             left: r.left + (i as i32) * seg + 2,
@@ -1079,6 +1175,15 @@ impl App {
                             if t.dark { t.field_border } else { t.border },
                             1.0,
                         );
+                    } else if down || hot {
+                        // 未选中的段也有轻量悬停/按下反馈，点起来更像真控件
+                        let sr = RECT {
+                            left: r.left + (i as i32) * seg + 3,
+                            top: r.top + 3,
+                            right: r.left + ((i as i32) + 1) * seg - 3,
+                            bottom: r.bottom - 3,
+                        };
+                        g.fill_round(sr, R_CTRL - 3, if down { t.pressed } else { t.hover });
                     }
                 }
             }
@@ -1124,6 +1229,7 @@ impl App {
         let cy = (r.top + r.bottom) / 2;
         unsafe {
             if let Some(g) = Gfx::new(dc) {
+                let hot = self.hover == Some(id) || self.dragging_slider == Some(id);
                 let tr = RECT {
                     left: r.left,
                     top: cy - track_h / 2,
@@ -1134,16 +1240,21 @@ impl App {
                 let fr = RECT { left: tr.left, top: tr.top, right: cx, bottom: tr.bottom };
                 g.fill_round(fr, track_h / 2, t.accent);
                 // 白色圆钮 + 强调色描边（拖动时加粗），下面一层很淡的投影让它"立"起来
-                g.fill_circle(cx + 1, cy + 1, knob / 2, argb(0x00000000, 0.10));
-                g.fill_circle(cx, cy, knob / 2, 0xFFFFFFFF);
+                let kr = knob / 2 + if self.dragging_slider == Some(id) { 1 } else { 0 };
+                if hot {
+                    // 悬停/拖动时的强调色光晕，明确告诉用户这个圆钮可拖
+                    g.fill_circle(cx, cy, kr + self.s(5), argb(t.accent, 0.16));
+                }
+                g.fill_circle(cx + 1, cy + 1, kr, argb(0x00000000, 0.10));
+                g.fill_circle(cx, cy, kr, 0xFFFFFFFF);
                 g.stroke_round(
                     RECT {
-                        left: cx - knob / 2,
-                        top: cy - knob / 2,
-                        right: cx + knob / 2,
-                        bottom: cy + knob / 2,
+                        left: cx - kr,
+                        top: cy - kr,
+                        right: cx + kr,
+                        bottom: cy + kr,
                     },
-                    knob / 2,
+                    kr,
                     t.accent,
                     if self.dragging_slider == Some(id) { 2.5 } else { 1.5 },
                 );
@@ -1302,6 +1413,16 @@ impl App {
         );
         unsafe {
             if let Some(g) = Gfx::new(dc) {
+                if focused {
+                    // 焦点柔和外环：比只换边框颜色更醒目，又不显得生硬
+                    let ring = RECT {
+                        left: r.left - 2,
+                        top: r.top - 2,
+                        right: r.right + 2,
+                        bottom: r.bottom + 2,
+                    };
+                    g.stroke_round(ring, R_CTRL + 2, argb(t.accent, 0.22), 2.0);
+                }
                 g.fill_round(r, R_CTRL, t.field);
                 g.stroke_round(r, R_CTRL, if focused { t.accent } else { t.field_border }, 1.0);
             }
@@ -1310,7 +1431,7 @@ impl App {
                 text(dc, tr, placeholder, self.font_small, t.text3, DT_LEFT, true);
             } else {
                 text(dc, tr, value, self.font, t.text, DT_LEFT, true);
-                if focused {
+                if focused && self.caret_on {
                     // 光标
                     let w = App::text_width_of(dc, value, self.font);
                     let cx = tr.left + w + 1;
@@ -1409,10 +1530,9 @@ unsafe fn font_face_name(font: &HFONT) -> String {
         self.s(CARD_TITLE_H + rows * ROW_H + CARD_PAD_B)
     }
 
-    /// 按当前内容区宽度决定单栏还是两栏。阈值取 780 逻辑像素：
-    /// 默认 1160 宽窗口（150% 下内容区约 890）是两栏，缩到最小（约 690）自动单栏。
-    fn cols(&self, x: i32, y: i32, w: i32) -> Cols {
-        Cols::new(x, y, w, self.s(COL_GAP), w < self.s(780))
+    /// 内容区单栏卡片流。所有页面都走同一个纵向轨道，阅读顺序唯一。
+    fn column(&self, x: i32, y: i32, w: i32) -> Column {
+        Column::new(x, y, w, self.s(CARD_GAP))
     }
 
     /// 内容不是标准行时：卡片高度 = 标题 + 自定义内容高 + 底部留白。
@@ -1455,6 +1575,20 @@ unsafe fn font_face_name(font: &HFONT) -> String {
     fn btn_row(&self, x: i32, y: i32, w: i32, n: i32, h: i32) -> Vec<RECT> {
         let gap = self.s(8);
         let bw = (w - gap * (n - 1)) / n;
+        (0..n)
+            .map(|i| RECT {
+                left: x + i * (bw + gap),
+                top: y,
+                right: x + i * (bw + gap) + bw,
+                bottom: y + self.s(h),
+            })
+            .collect()
+    }
+
+    /// 限宽按钮条：单栏里按钮不再被拉成整行横条，而是保持紧凑、左对齐。
+    fn btn_strip(&self, x: i32, y: i32, avail_w: i32, n: i32, h: i32, max_w: i32) -> Vec<RECT> {
+        let gap = self.s(8);
+        let bw = ((avail_w - gap * (n - 1)) / n).min(self.s(max_w));
         (0..n)
             .map(|i| RECT {
                 left: x + i * (bw + gap),
@@ -1518,7 +1652,7 @@ unsafe fn font_face_name(font: &HFONT) -> String {
             }
             self.icon_font_ok = icon_ok;
             // 诊断：XUNYIN_UI_DUMP 时把侧栏图标实际用的字体记下来（排查图标显示问题用）
-            if let Ok(dir) = std::env::var("XUNYIN_UI_DUMP") {
+            if let Some(dir) = self.dump_dir.as_deref() {
                 let face = if icon_ok {
                     Self::font_face_name(&self.font_icon)
                 } else {
@@ -2002,6 +2136,7 @@ impl App {
         let user = self.core.user_data_dir.clone();
         let slot = self.task.clone();
         let flag = self.task_running.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
         if let Ok(mut g) = self.task.lock() {
             *g = None;
         }
@@ -2014,6 +2149,11 @@ impl App {
             };
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
             flag.store(false, Ordering::SeqCst);
+            // 完成后立刻唤醒界面，不必等轮询定时器慢慢转
+            let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), MSG_TASK_DONE, WPARAM(0), LPARAM(0));
+            }
         });
         unsafe {
             let _ = SetTimer(Some(self.hwnd), TIMER_TASK, 500, None);
@@ -2022,6 +2162,60 @@ impl App {
             4 => "正在检查并更新词库（需要时会下载约 40MB）…",
             _ => "正在回滚词库…",
         });
+    }
+
+    /// 检查后台任务结果并刷新界面状态（词库下载/部署/回滚，以及输入统计）。
+    fn poll_task(&mut self, hwnd: HWND) {
+        // 输入统计页开着时读一次小文件，这样窗口开着打字，数字也会跟着涨
+        if self.page == PAGE_STATS {
+            let fresh = self.core.input_stats();
+            if fresh != self.input_stats {
+                self.input_stats = fresh;
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+        }
+        let mut done: Option<Result<String, String>> = None;
+        if let Ok(mut g) = self.task.lock() {
+            if g.is_some() {
+                done = g.take();
+            }
+        }
+        if let Some(r) = done {
+            let kind = self.task_kind;
+            self.task_kind = 0;
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_TASK) };
+            match r {
+                Ok(msg) => {
+                    self.toast(&msg);
+                    // 部署/回滚之后要重建索引并刷新统计
+                    if kind == 2 || kind == 3 {
+                        self.core.redeploy();
+                        self.stats = self.core.dict_stats();
+                    }
+                }
+                Err(e) => self.toast(&format!("失败：{e}")),
+            }
+            self.dict_state = self.core.dict_update_state();
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+        }
+    }
+
+    /// 让某个文本输入框获得焦点，并启动光标闪烁。
+    fn focus_text(&mut self, f: Focus) {
+        self.focus = f;
+        self.caret_on = true;
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_CARET, 530, None);
+        }
+    }
+
+    /// 取消文本焦点并停掉光标定时器。
+    fn clear_focus(&mut self) {
+        self.focus = Focus::None;
+        self.caret_on = true;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_CARET);
+        }
     }
 
     fn open_color(&mut self, i: usize) {
@@ -2057,7 +2251,7 @@ impl App {
                 | Id::PhraseText
                 | Id::PhraseWeight
         ) {
-            self.focus = Focus::None;
+            self.clear_focus();
         }
         // 下拉展开时点到别处：先收起来（以前会一直挂着，像界面卡住了）。
         // 点下拉标题本身（会 toggle）或点下拉里的选项（i < 100）不在这里收。
@@ -2078,7 +2272,7 @@ impl App {
                 self.page = i;
                 self.scroll = 0;
                 self.combo_open = None;
-                self.focus = Focus::None;
+                self.clear_focus();
             }
             // 所有下拉都在这里登记：以前漏了「删词键」和「字体」，
             // 点上去毫无反应（下拉项都在，就是打不开）。
@@ -2210,13 +2404,13 @@ impl App {
                 self.cfg.input.enable_custom_phrase = !self.cfg.input.enable_custom_phrase;
                 self.mark_dirty();
             }
-            Id::PunctKey => self.focus = Focus::PunctKey,
-            Id::PunctOut => self.focus = Focus::PunctOut,
+            Id::PunctKey => self.focus_text(Focus::PunctKey),
+            Id::PunctOut => self.focus_text(Focus::PunctOut),
             Id::PunctRow(i) => self.punct_sel = Some(i),
-            Id::PhraseQuery => self.focus = Focus::PhraseQuery,
-            Id::PhraseCode => self.focus = Focus::PhraseCode,
-            Id::PhraseText => self.focus = Focus::PhraseText,
-            Id::PhraseWeight => self.focus = Focus::PhraseWeight,
+            Id::PhraseQuery => self.focus_text(Focus::PhraseQuery),
+            Id::PhraseCode => self.focus_text(Focus::PhraseCode),
+            Id::PhraseText => self.focus_text(Focus::PhraseText),
+            Id::PhraseWeight => self.focus_text(Focus::PhraseWeight),
             Id::PhraseRow(vi) => {
                 // vi 是"当前显示表"里的下标，换算回 phrase_rows 的下标
                 if let Some(&ri) = self.phrase_view().get(vi) {
@@ -2787,12 +2981,16 @@ fn pick_folder(hwnd: HWND) -> Option<std::path::PathBuf> {
 
 // ---------------- 窗口过程与入口 ----------------
 
-const MSG_DEFERRED: u32 = WM_APP + 1;
+/// 后台初始化引擎完成；参数无意义
+const MSG_ENGINE_READY: u32 = WM_APP + 1;
+/// 后台词库任务完成；在 UI 线程里检查结果槽
+const MSG_TASK_DONE: u32 = WM_APP + 2;
 const TIMER_SAVE: usize = 1;
 const TIMER_TOAST: usize = 2;
-const TIMER_ENGINE: usize = 3;
 /// 后台任务轮询（词库下载/部署/回滚）
 const TIMER_TASK: usize = 4;
+/// 文本输入光标闪烁
+const TIMER_CARET: usize = 5;
 
 fn point(lparam: LPARAM) -> POINT {
     POINT {
@@ -2874,21 +3072,33 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         match msg {
             WM_CREATE => {
                 let app = App::create(hwnd);
+                let bg_core = app.core.clone();
+                let hwnd_raw = hwnd.0 as isize;
                 let ptr = Box::into_raw(app);
                 set_app_ptr(hwnd, ptr);
-                let _ = PostMessageW(Some(hwnd), MSG_DEFERRED, WPARAM(0), LPARAM(0));
-                let _ = SetTimer(Some(hwnd), TIMER_ENGINE, 1200, None);
+                // 引擎初始化可能要加载/编译词库，放到后台线程，窗口先画出来；
+                // 完成后 PostMessage 回 UI 线程刷新方案列表与统计。
+                std::thread::spawn(move || {
+                    bg_core.init_engine();
+                    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+                    let _ = PostMessageW(Some(hwnd), MSG_ENGINE_READY, WPARAM(0), LPARAM(0));
+                });
                 LRESULT(0)
             }
-            MSG_DEFERRED => {
+            MSG_ENGINE_READY => {
                 if let Some(app) = main_of(hwnd) {
-                    app.core.init_engine();
                     app.schemas = app.core.schemas();
                     app.stats = app.core.dict_stats();
                     app.input_stats = app.core.input_stats();
                     app.backups = app.core.list_backups();
                     app.engine_ready = !app.schemas.is_empty();
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            MSG_TASK_DONE => {
+                if let Some(app) = main_of(hwnd) {
+                    app.poll_task(hwnd);
                 }
                 LRESULT(0)
             }
@@ -2931,7 +3141,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     let pt = point(lparam);
                     let hit = app.hit_test(pt.x, pt.y);
                     app.pressed = hit;
-                    if let Ok(dir) = std::env::var("XUNYIN_UI_DUMP") {
+                    if let Some(dir) = app.dump_dir.as_deref() {
                         let _ = std::fs::write(
                             std::path::Path::new(&dir).join("click.log"),
                             format!("down ({},{}) hit={:?}\n", pt.x, pt.y, hit),
@@ -2979,7 +3189,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     } else {
                         // 点空白处：收起下拉、取消文本焦点
                         app.combo_open = None;
-                        app.focus = Focus::None;
+                        app.clear_focus();
                     }
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -2988,7 +3198,19 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             WM_MOUSEWHEEL => {
                 if let Some(app) = main_of(hwnd) {
                     let delta = (((wparam.0 >> 16) & 0xFFFF) as i16 as i32) / 120;
-                    app.scroll = (app.scroll - delta * app.s(64)).clamp(0, app.scroll_max.max(0));
+                    // WM_MOUSEWHEEL 的 lParam 是屏幕坐标；指针在侧栏时滚导航，在内容区时滚页面
+                    let mut pt = POINT {
+                        x: (lparam.0 & 0xFFFF) as i16 as i32,
+                        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                    };
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    if pt.x < app.s(SIDE_W) {
+                        app.nav_scroll = (app.nav_scroll - delta * app.s(48))
+                            .clamp(0, app.nav_max.max(0));
+                    } else {
+                        app.scroll = (app.scroll - delta * app.s(64))
+                            .clamp(0, app.scroll_max.max(0));
+                    }
                     // 下拉是跟着控件矩形画的，滚动后位置就错了，直接收起
                     app.combo_open = None;
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -3000,31 +3222,37 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     match (wparam.0 as u32, app.focus) {
                         (0x08, Focus::PunctKey) => {
                             app.punct_key.pop();
+                            app.caret_on = true;
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                         (0x08, Focus::PunctOut) => {
                             app.punct_out.pop();
+                            app.caret_on = true;
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                         (0x08, Focus::PhraseQuery) => {
                             app.phrase_query.pop();
+                            app.caret_on = true;
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                         (0x08, Focus::PhraseCode) => {
                             app.phrase_code.pop();
+                            app.caret_on = true;
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                         (0x08, Focus::PhraseText) => {
                             app.phrase_text.pop();
+                            app.caret_on = true;
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                         (0x08, Focus::PhraseWeight) => {
                             app.phrase_weight.pop();
+                            app.caret_on = true;
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                         (0x1B, _) => {
                             app.combo_open = None;
-                            app.focus = Focus::None;
+                            app.clear_focus();
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                         _ => {}
@@ -3045,6 +3273,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                                 Focus::PhraseWeight => app.phrase_weight.push(ch),
                                 Focus::None => {}
                             }
+                            app.caret_on = true;
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     }
@@ -3063,61 +3292,16 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         app.toast.clear();
                     }
                     let _ = InvalidateRect(Some(hwnd), None, false);
-                } else if wparam.0 == TIMER_ENGINE {
-                    if let Some(app) = main_of(hwnd) {
-                        if !app.engine_ready {
-                            let schemas = app.core.schemas();
-                            if !schemas.is_empty() {
-                                app.schemas = schemas;
-                                app.stats = app.core.dict_stats();
-                                app.backups = app.core.list_backups();
-                                app.engine_ready = true;
-                                let _ = InvalidateRect(Some(hwnd), None, false);
-                            }
-                        }
-                        if app.engine_ready {
-                            let _ = KillTimer(Some(hwnd), TIMER_ENGINE);
-                        }
-                    }
                 } else if wparam.0 == TIMER_TASK {
-                    // 后台任务（词库下载/部署/回滚）完成检查
-                    // 顺带刷新输入统计：只在"关于与维护"页开着时读一次小文件，
-                    // 这样窗口开着打字，数字也会跟着涨
                     if let Some(app) = main_of(hwnd) {
-                        if app.page == PAGES.len() - 1 {
-                            let fresh = app.core.input_stats();
-                            if fresh != app.input_stats {
-                                app.input_stats = fresh;
-                                let _ = InvalidateRect(Some(hwnd), None, false);
-                            }
-                        }
+                        app.poll_task(hwnd);
                     }
-                    let mut done: Option<Result<String, String>> = None;
-                    let mut kind = 0u8;
+                } else if wparam.0 == TIMER_CARET {
                     if let Some(app) = main_of(hwnd) {
-                        kind = app.task_kind;
-                        if let Ok(mut g) = app.task.lock() {
-                            if g.is_some() {
-                                done = g.take();
-                            }
-                        }
-                    }
-                    if let Some(r) = done {
-                        let _ = KillTimer(Some(hwnd), TIMER_TASK);
-                        if let Some(app) = main_of(hwnd) {
-                            app.task_kind = 0;
-                            match r {
-                                Ok(msg) => {
-                                    app.toast(&msg);
-                                    // 部署/回滚之后要重建索引并刷新统计
-                                    if kind == 2 || kind == 3 {
-                                        app.core.redeploy();
-                                        app.stats = app.core.dict_stats();
-                                    }
-                                }
-                                Err(e) => app.toast(&format!("失败：{e}")),
-                            }
-                            app.dict_state = app.core.dict_update_state();
+                        if app.focus == Focus::None {
+                            let _ = KillTimer(Some(hwnd), TIMER_CARET);
+                        } else {
+                            app.caret_on = !app.caret_on;
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     }
@@ -3157,6 +3341,17 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 LRESULT(0)
             }
             WM_DESTROY => {
+                // 释放缓存的双缓冲 DC/位图，避免窗口关闭时泄漏 GDI 对象
+                if let Some(app) = main_of(hwnd) {
+                    Gfx::clear_cache();
+                    if !app.mem_dc.0.is_null() {
+                        SelectObject(app.mem_dc, app.mem_old);
+                        let _ = DeleteObject(HGDIOBJ(app.mem_bmp.0));
+                        let _ = DeleteDC(app.mem_dc);
+                        app.mem_dc = HDC::default();
+                        app.mem_bmp = HBITMAP::default();
+                    }
+                }
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -3220,8 +3415,8 @@ pub fn run() {
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
             let sw = GetSystemMetrics(SM_CXSCREEN).max(640);
             let sh = GetSystemMetrics(SM_CYSCREEN).max(480);
-            let ww = (1160 * dpi / 96).min(sw - 24).max(760 * dpi / 96);
-            let wh = (780 * dpi / 96).min(sh - 80).max(560 * dpi / 96);
+            let ww = (1080 * dpi / 96).min(sw - 24).max(760 * dpi / 96);
+            let wh = (800 * dpi / 96).min(sh - 80).max(560 * dpi / 96);
             let wx = ((sw - ww) / 2).max(0);
             let wy = ((sh - wh) / 2).max(0);
             let _ = SetWindowPos(hwnd, None, wx, wy, ww, wh, SWP_NOZORDER);
@@ -3260,9 +3455,25 @@ fn paint(app: &mut App) {
         let mut rc = RECT::default();
         let _ = GetClientRect(app.hwnd, &mut rc);
         let (w, h) = (rc.right, rc.bottom);
-        let mem = CreateCompatibleDC(Some(hdc));
-        let bmp = CreateCompatibleBitmap(hdc, w, h);
-        let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
+        // 离屏画布常驻复用：窗口尺寸不变时不再每帧 CreateCompatibleBitmap/DeleteObject。
+        // 整窗先在内存里画完，最后一次性 BitBlt，避免控件逐块闪烁。
+        if app.mem_dc.0.is_null() || app.mem_w != w || app.mem_h != h {
+            if !app.mem_dc.0.is_null() {
+                Gfx::clear_cache();
+                SelectObject(app.mem_dc, app.mem_old);
+                let _ = DeleteObject(HGDIOBJ(app.mem_bmp.0));
+                let _ = DeleteDC(app.mem_dc);
+            }
+            let dc = CreateCompatibleDC(Some(hdc));
+            let bmp = CreateCompatibleBitmap(hdc, w.max(1), h.max(1));
+            let old = SelectObject(dc, HGDIOBJ(bmp.0));
+            app.mem_dc = dc;
+            app.mem_bmp = bmp;
+            app.mem_old = old;
+            app.mem_w = w;
+            app.mem_h = h;
+        }
+        let mem = app.mem_dc;
         app.hits.clear();
         // 卡片矩形每帧重算（以前只在启动时清空，悬停重绘会一直往 Vec 里追加 ——
         // 既是内存泄漏，也让 XUNYIN_UI_DUMP 的布局检查混进上一帧的旧卡片）
@@ -3283,19 +3494,48 @@ fn paint(app: &mut App) {
             );
         }
         {
-            let lr = RECT { left: app.s(22), top: app.s(18), right: side_w - app.s(12), bottom: app.s(46) };
-            text(mem, lr, "迅音输入法", app.font_title, t.text, DT_LEFT, true);
-            let sr = RECT { left: app.s(23), top: app.s(47), right: side_w - app.s(12), bottom: app.s(65) };
+            // 品牌标记：强调色圆角方块 + 右侧标题，比纯文字更像一个成熟产品的设置中心
+            let mark = RECT {
+                left: app.s(20),
+                top: app.s(22),
+                right: app.s(56),
+                bottom: app.s(58),
+            };
+            if let Some(g) = Gfx::new(mem) {
+                g.fill_round(mark, 10, t.accent);
+            }
+            text(mem, mark, "音", app.font_section, 0xFFFFFFFF, DT_CENTER, true);
+            let lr = RECT {
+                left: app.s(66),
+                top: app.s(20),
+                right: side_w - app.s(10),
+                bottom: app.s(42),
+            };
+            text(mem, lr, "迅音输入法", app.font_section, t.text, DT_LEFT, true);
+            let sr = RECT {
+                left: app.s(67),
+                top: app.s(43),
+                right: side_w - app.s(10),
+                bottom: app.s(61),
+            };
             text(mem, sr, "设置中心", app.font_small, t.text3, DT_LEFT, true);
         }
-        // 分组导航：组名是小号浅色字，条目 36px 高；8 页 + 4 个组名在最小窗口里也放得下
-        let mut ny = app.s(88);
+        // 分组导航：组名小号浅色字 + 30px 条目；五组 15 页，窗口较矮时滚轮滚动侧栏。
+        // 导航区域与底部页脚隔开，裁剪后只绘制可见部分，避免条目压到页脚。
+        let nav_top = app.s(78);
+        let nav_bot = h - app.s(64);
+        let nav_content = nav_content_h(app);
+        app.nav_max = (nav_top + nav_content - nav_bot).max(0);
+        app.nav_scroll = app.nav_scroll.clamp(0, app.nav_max);
+        let mut ny = nav_top - app.nav_scroll;
         let mut last_group = "";
-        let nav_h = app.s(38);
+        let nav_h = app.s(30);
+        let saved_dc = SaveDC(mem);
+        let _ = IntersectClipRect(mem, 0, nav_top, side_w, nav_bot);
         for (i, page) in PAGES.iter().enumerate() {
             if page.group != last_group {
                 if !last_group.is_empty() {
-                    ny += app.s(14);
+                    ny += app.s(10);
                 }
                 let gr = RECT {
                     left: app.s(23),
@@ -3304,60 +3544,97 @@ fn paint(app: &mut App) {
                     bottom: ny + app.s(18),
                 };
                 text(mem, gr, page.group, app.font_small, t.text3, DT_LEFT, true);
-                ny += app.s(21);
+                ny += app.s(20);
                 last_group = page.group;
             }
             let r = RECT {
                 left: app.s(10),
                 top: ny,
                 right: side_w - app.s(10),
-                bottom: ny + app.s(36),
+                bottom: ny + app.s(30),
             };
             let id = Id::Nav(i);
             let sel = app.page == i;
             let hot = app.hover == Some(id);
-            if let Some(g) = Gfx::new(mem) {
-                if sel {
-                    g.fill_round(r, R_CTRL, t.accent_soft);
-                } else if hot {
-                    g.fill_round(r, R_CTRL, t.hover);
-                }
-            }
-            // 选中态：胶囊底色 + 胶囊内侧一条圆角指示条（比整块高亮底更克制）
-            if sel {
+            if r.bottom > nav_top && r.top < nav_bot {
                 if let Some(g) = Gfx::new(mem) {
-                    let cy = (r.top + r.bottom) / 2;
-                    g.fill_round(
-                        RECT {
-                            left: r.left + app.s(5),
-                            top: cy - app.s(7),
-                            right: r.left + app.s(8),
-                            bottom: cy + app.s(7),
-                        },
-                        app.s(2),
-                        t.accent,
-                    );
+                    if sel {
+                        g.fill_round(r, R_CTRL, t.accent_soft);
+                    } else if hot {
+                        g.fill_round(r, R_CTRL, t.hover);
+                    }
                 }
+                // 选中态：胶囊底色 + 胶囊内侧一条圆角指示条（比整块高亮底更克制）
+                if sel {
+                    if let Some(g) = Gfx::new(mem) {
+                        let cy = (r.top + r.bottom) / 2;
+                        g.fill_round(
+                            RECT {
+                                left: r.left + app.s(5),
+                                top: cy - app.s(7),
+                                right: r.left + app.s(8),
+                                bottom: cy + app.s(7),
+                            },
+                            app.s(2),
+                            t.accent,
+                        );
+                    }
+                }
+                let (glyph, ifont) = if app.icon_font_ok {
+                    (page.icon, app.font_icon)
+                } else {
+                    (PAGES_EMOJI[i], app.font)
+                };
+                let ir = RECT { left: r.left + app.s(13), top: r.top, right: r.left + app.s(37), bottom: r.bottom };
+                text(mem, ir, glyph, ifont, if sel { t.accent } else { t.text2 }, DT_LEFT, true);
+                let nr = RECT { left: r.left + app.s(41), top: r.top, right: r.right - app.s(6), bottom: r.bottom };
+                text(
+                    mem,
+                    nr,
+                    page.title,
+                    if sel { app.font_bold } else { app.font },
+                    if sel { t.text } else { t.text2 },
+                    DT_LEFT,
+                    true,
+                );
+                let hr = RECT {
+                    left: r.left,
+                    top: r.top.max(nav_top),
+                    right: r.right,
+                    bottom: r.bottom.min(nav_bot),
+                };
+                app.hits.push(Hit { id, rect: hr });
             }
-            let (glyph, ifont) = if app.icon_font_ok {
-                (page.icon, app.font_icon)
-            } else {
-                (PAGES_EMOJI[i], app.font)
-            };
-            let ir = RECT { left: r.left + app.s(13), top: r.top, right: r.left + app.s(37), bottom: r.bottom };
-            text(mem, ir, glyph, ifont, if sel { t.accent } else { t.text2 }, DT_LEFT, true);
-            let nr = RECT { left: r.left + app.s(41), top: r.top, right: r.right - app.s(6), bottom: r.bottom };
-            text(
-                mem,
-                nr,
-                page.title,
-                if sel { app.font_bold } else { app.font },
-                if sel { t.text } else { t.text2 },
-                DT_LEFT,
-                true,
-            );
-            app.hits.push(Hit { id, rect: r });
             ny += nav_h;
+        }
+        if saved_dc != 0 {
+            let _ = RestoreDC(mem, saved_dc);
+        }
+        // 侧栏滚动条提示：只显示位置，滚轮即可滚动
+        if app.nav_max > 0 {
+            let track_h = (nav_bot - nav_top).max(1);
+            let ratio = (track_h as f32 / nav_content.max(1) as f32).clamp(0.0, 1.0);
+            let thumb_h = ((track_h as f32 * ratio).round() as i32).clamp(app.s(24), track_h);
+            let frac = (app.nav_scroll as f32 / app.nav_max.max(1) as f32).clamp(0.0, 1.0);
+            let thumb_top = nav_top + ((track_h - thumb_h) as f32 * frac).round() as i32;
+            let tx = side_w - app.s(8);
+            if let Some(g) = Gfx::new(mem) {
+                g.fill_round(
+                    RECT { left: tx, top: nav_top, right: tx + app.s(3), bottom: nav_bot },
+                    app.s(2),
+                    argb(t.text, if t.dark { 0.10 } else { 0.05 }),
+                );
+                g.fill_round(
+                    RECT {
+                        left: tx,
+                        top: thumb_top,
+                        right: tx + app.s(4),
+                        bottom: thumb_top + thumb_h,
+                    },
+                    app.s(2),
+                    argb(t.text2, 0.35),
+                );
+            }
         }
         {
             // 页脚（版本 + 自动保存提示）上方加一条细分隔线，把导航和说明分开
@@ -3379,21 +3656,34 @@ fn paint(app: &mut App) {
             text(mem, hr, "所有更改自动保存", app.font_small, t.text3, DT_LEFT, true);
         }
 
-        // 内容区（滚动 + 裁剪）。右侧留 12px 给滚动条，卡片右边缘不会和它打架。
-        let cx = side_w + app.s(20);
-        let cw = (w - cx - app.s(24)).max(app.s(520));
-        let cy0 = app.s(20);
-        let clip = CreateRectRgn(cx, cy0, w, h);
+        // 内容区（滚动 + 裁剪）：固定单栏、封顶居中；窄窗时自然收缩。
+        // 右侧留 4px 给滚动条，卡片右边缘不会和它打架。
+        let (cx, cw) = single_column_geom(
+            side_w,
+            w - app.s(4),
+            app.s(CONTENT_MAX_W),
+            app.s(CONTENT_PAD_X),
+        );
+        let cy0 = app.s(24);
+        let clip = CreateRectRgn(side_w, cy0, w, h);
         let _ = SelectClipRgn(mem, Some(clip));
         let used = match app.page {
-            0 => draw_input(app, mem, cx, cy0 - app.scroll, cw),
-            1 => draw_keys(app, mem, cx, cy0 - app.scroll, cw),
-            2 => draw_appearance(app, mem, cx, cy0 - app.scroll, cw),
-            3 => draw_candidate(app, mem, cx, cy0 - app.scroll, cw),
-            4 => draw_status(app, mem, cx, cy0 - app.scroll, cw),
-            5 => draw_dict(app, mem, cx, cy0 - app.scroll, cw),
-            6 => draw_phrases(app, mem, cx, cy0 - app.scroll, cw),
-            _ => draw_about(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_INPUT => draw_input(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_INPUT_ASSIST => draw_input_assist(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_KEYS => draw_keys(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_APPEARANCE => draw_appearance(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_CANDIDATE => draw_candidate(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_STATUS => draw_status(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_SKIN => draw_skin(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_DICT => draw_dict(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_USER_DICT => draw_user_dict(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_DICT_EXT => draw_dict_ext(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_PHRASES => draw_phrases(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_SHORTCUTS => draw_shortcuts(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_STATS => draw_stats(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_MAINTENANCE => draw_maintenance(app, mem, cx, cy0 - app.scroll, cw),
+            i if i == PAGE_UPDATE_ABOUT => draw_update_about(app, mem, cx, cy0 - app.scroll, cw),
+            _ => draw_input(app, mem, cx, cy0 - app.scroll, cw),
         };
         // 注意：绘制时已经减去了 scroll，所以这里要先加回来才是真正的内容高度。
         // 之前直接拿 used 算，scroll_max 会随当前滚动位置变化 → 滚到底再上滚时
@@ -3405,18 +3695,18 @@ fn paint(app: &mut App) {
             app.scroll = app.scroll_max;
         }
         // 调试导出（仅当设置 XUNYIN_UI_DUMP 时）：供自动化检查布局越界与滚动稳定性
-        if let Ok(dir) = std::env::var("XUNYIN_UI_DUMP") {
+        if let Some(dir) = app.dump_dir.as_deref() {
             use std::io::Write;
-            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::create_dir_all(dir);
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(std::path::Path::new(&dir).join("paint.log"))
+                .open(std::path::Path::new(dir).join("paint.log"))
             {
                 let _ = writeln!(
                     f,
-                    "page={} scroll={} scroll_max={} content_h={} client={}x{}",
-                    app.page, app.scroll, app.scroll_max, content_h, w, h
+                    "page={} scroll={} scroll_max={} nav_scroll={} nav_max={} content_h={} client={}x{}",
+                    app.page, app.scroll, app.scroll_max, app.nav_scroll, app.nav_max, content_h, w, h
                 );
             }
             let mut lines = String::new();
@@ -3427,8 +3717,8 @@ fn paint(app: &mut App) {
                     hh.id, r.left, r.top, r.right, r.bottom
                 ));
             }
-            let _ = std::fs::write(std::path::Path::new(&dir).join("hits.txt"), lines);
-            // 卡片矩形：用于自动检查两栏是否参差、卡片是否越界/重叠
+            let _ = std::fs::write(std::path::Path::new(dir).join("hits.txt"), lines);
+            // 卡片矩形：用于自动检查单栏是否越界/重叠
             let mut cards = String::new();
             for r in &app.cards {
                 cards.push_str(&format!(
@@ -3436,7 +3726,7 @@ fn paint(app: &mut App) {
                     r.left, r.top, r.right, r.bottom
                 ));
             }
-            let _ = std::fs::write(std::path::Path::new(&dir).join("cards.txt"), cards);
+            let _ = std::fs::write(std::path::Path::new(dir).join("cards.txt"), cards);
         }
         let _ = SelectClipRgn(mem, None);
         let _ = DeleteObject(HGDIOBJ(clip.0));
@@ -3485,7 +3775,7 @@ fn paint(app: &mut App) {
 
         // 调试：浮层画完后再导出一份完整命中区（含下拉项/滚动条），
         // 自动化点击测试用它找 ComboItem；布局检查仍用上面那份（不含浮层）。
-        if let Ok(dir) = std::env::var("XUNYIN_UI_DUMP") {
+        if let Some(dir) = app.dump_dir.as_deref() {
             let mut lines = String::new();
             for hh in &app.hits {
                 let r = hh.rect;
@@ -3494,7 +3784,7 @@ fn paint(app: &mut App) {
                     hh.id, r.left, r.top, r.right, r.bottom
                 ));
             }
-            let _ = std::fs::write(std::path::Path::new(&dir).join("hits-all.txt"), lines);
+            let _ = std::fs::write(std::path::Path::new(dir).join("hits-all.txt"), lines);
         }
 
         // 悬停提示（皮肤中心的每一项、按钮等给一句话说明）
@@ -3567,7 +3857,8 @@ fn paint(app: &mut App) {
         if !app.toast.is_empty() && std::time::Instant::now() < app.toast_until {
             let msg = app.toast.clone();
             let tw = App::text_width_of(mem, &msg, app.font) + app.s(30);
-            let r = RECT { left: cx, top: h - app.s(48), right: cx + tw, bottom: h - app.s(16) };
+            let tx = (cx + (cw - tw) / 2).max(cx);
+            let r = RECT { left: tx, top: h - app.s(48), right: tx + tw, bottom: h - app.s(16) };
             if let Some(g) = Gfx::new(mem) {
                 // 提示条：深色主题用略亮的灰、浅色主题用深灰 + 白字（白底 + 深字的"系统提示"
                 // 在这套界面里太轻，容易看不见）
@@ -3578,20 +3869,16 @@ fn paint(app: &mut App) {
         }
 
         let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
-        SelectObject(mem, old_bmp);
-        let _ = DeleteObject(HGDIOBJ(bmp.0));
-        let _ = DeleteDC(mem);
         let _ = EndPaint(app.hwnd, &mut ps);
     }
 }
 
 fn draw_input(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let y0 = page_header(app, dc, x0, y0, w);
-    let mut cols = app.cols(x0, y0, w);
+    let mut col = app.column(x0, y0, w);
 
-    // 左栏：输入方案 + 输入模式；右栏：候选来源 + 学习与快捷。
-    // 两栏各 2 张卡片、总高相同（144+236 / 190+190），底部自然对齐。
-    let (x, cy0, col_w) = cols.put(0, app.card_h(2));
+    // 单栏纵向阅读：方案与候选 → 输入模式 → 候选来源 → 学习与快捷。
+    let (x, cy0, col_w) = col.next(app.card_h(2));
     let cy = app.card(dc, x, cy0, col_w, app.card_h(2), "输入方案与候选", "");
     let schema_name = app
         .schemas
@@ -3616,7 +3903,7 @@ fn draw_input(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     );
 
     let mode = app.card_h(4);
-    let (x, cy0, col_w) = cols.put(0, mode);
+    let (x, cy0, col_w) = col.next(mode);
     let cy = app.card(dc, x, cy0, col_w, mode, "输入模式", "");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
@@ -3641,8 +3928,16 @@ fn draw_input(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         Id::SwitchPerApp, app.cfg.input.per_app_mode,
     );
 
+    col.bottom() + app.s(16)
+}
+
+/// 候选与学习：候选来源、词语联想、自学习与快捷输入。
+fn draw_input_assist(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
+
     let src = app.card_h(3);
-    let (x, cy0, col_w) = cols.put(1, src);
+    let (x, cy0, col_w) = col.next(src);
     let cy = app.card(dc, x, cy0, col_w, src, "候选来源", "关闭后不再出现该类候选");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
@@ -3658,7 +3953,7 @@ fn draw_input(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     }
 
     let assist = app.card_h(4);
-    let (x, cy0, col_w) = cols.put(1, assist);
+    let (x, cy0, col_w) = col.next(assist);
     let cy = app.card(dc, x, cy0, col_w, assist, "学习与快捷", "");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
@@ -3674,15 +3969,16 @@ fn draw_input(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         app.row_toggle(dc, lx, cy + app.s(ROW_H) * i as i32, inner, label, desc, id, on);
     }
 
-    cols.bottom() + app.s(10)
+    col.bottom() + app.s(16)
 }
 
 fn draw_keys(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let t = app.theme.clone();
     let y0 = page_header(app, dc, x0, y0, w);
-    let mut cols = app.cols(x0, y0, w);
+    let mut col = app.column(x0, y0, w);
 
     let keys_h = app.card_h(4);
-    let (x, cy0, col_w) = cols.put(0, keys_h);
+    let (x, cy0, col_w) = col.next(keys_h);
     let cy = app.card(dc, x, cy0, col_w, keys_h, "按键行为", "");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
@@ -3699,7 +3995,7 @@ fn draw_keys(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     // 自定义标点：列表 + 两个输入框 + 添加/删除。两条输入行比硬塞一行好读。
     let punct_inner = app.s(160 + 12 + 32 + 10 + 34);
     let punct_h = app.card_h_inner(punct_inner);
-    let (x, cy0, col_w) = cols.put(1, punct_h);
+    let (x, cy0, col_w) = col.next(punct_h);
     let cy = app.card(dc, x, cy0, col_w, punct_h, "自定义标点", "留空则沿用内置标点表");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
@@ -3720,43 +4016,68 @@ fn draw_keys(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     app.text_field(dc, Id::PunctKey, kr, &app.punct_key.clone(), "按键，如 ，");
     app.text_field(dc, Id::PunctOut, ov, &app.punct_out.clone(), "上屏文本，如 ……");
     let fy = fy + app.s(42);
-    let btns = app.btn_row(lx, fy, inner, 2, 34);
+    let btns = app.btn_strip(lx, fy, inner, 2, 34, 128);
     app.button(dc, Id::PunctAdd, btns[0], "添加", true);
     app.button_danger(dc, Id::PunctDel, btns[1], "删除所选");
+    unsafe {
+        let hr = RECT {
+            left: btns[1].right + app.s(12),
+            top: fy,
+            right: lx + inner,
+            bottom: fy + app.s(34),
+        };
+        text(dc, hr, "选中列表中的一项后可删除", app.font_small, t.text3, DT_LEFT, true);
+    }
 
-    cols.bottom() + app.s(10)
+    col.bottom() + app.s(16)
 }
 
 
 fn draw_appearance(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let y0 = page_header(app, dc, x0, y0, w);
-    let mut cols = app.cols(x0, y0, w);
+    let mut col = app.column(x0, y0, w);
 
-    // 左栏：预览 + 主题预设；右栏：逐项配色。
+    // 单栏：预览 → 主题预设 → 逐项配色。
     let preview_h = app.card_h_inner(app.s(186));
-    let (x, cy0, col_w) = cols.put(0, preview_h);
+    let (x, cy0, col_w) = col.next(preview_h);
     let cy = app.card(dc, x, cy0, col_w, preview_h, "候选窗预览", "跟随下面的设置实时变化");
     let pr = RECT { left: x + app.s(18), top: cy, right: x + col_w - app.s(18), bottom: cy + app.s(186) };
     app.draw_candidate_preview(dc, pr);
 
     let preset_h = app.card_h_inner(app.s(34 + 8 + 34));
-    let (x, cy0, col_w) = cols.put(0, preset_h);
+    let (x, cy0, col_w) = col.next(preset_h);
     let cy = app.card(dc, x, cy0, col_w, preset_h, "主题与配色", "");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
-    let presets = app.btn_row(lx, cy, inner, 3, 34);
+    let presets = app.btn_strip(lx, cy, inner, 3, 34, 168);
     for (i, name) in ["浅色", "深色", "护眼"].iter().enumerate() {
         app.button(dc, Id::ThemePreset(i), presets[i], name, theme_preset_active(app, i));
     }
-    let files = app.btn_row(lx, cy + app.s(42), inner, 2, 34);
+    let files = app.btn_strip(lx, cy + app.s(42), inner, 2, 34, 184);
     app.button(dc, Id::SkinExport, files[0], "导出配色文件…", false);
     app.button(dc, Id::SkinImport, files[1], "导入配色文件…", false);
 
     let color_h = app.card_h_inner(app.s(40 * 7));
-    let (x, cy0, col_w) = cols.put(1, color_h);
+    let (x, cy0, col_w) = col.next(color_h);
     let cy = app.card(dc, x, cy0, col_w, color_h, "自定义颜色", "点色块或「选择…」调色");
     let mut fy = cy;
     for (i, label) in COLOR_LABELS.iter().enumerate() {
+        if i > 0 {
+            unsafe {
+                if let Some(g) = Gfx::new(dc) {
+                    g.fill_round(
+                        RECT {
+                            left: x + app.s(18),
+                            top: fy,
+                            right: x + col_w - app.s(18),
+                            bottom: fy + 1,
+                        },
+                        0,
+                        app.theme.divider,
+                    );
+                }
+            }
+        }
         let color = color_of(app, i);
         let lr = RECT { left: x + app.s(18), top: fy + app.s(6), right: x + app.s(112), bottom: fy + app.s(28) };
         unsafe {
@@ -3774,16 +4095,16 @@ fn draw_appearance(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         fy += app.s(40);
     }
 
-    cols.bottom() + app.s(10)
+    col.bottom() + app.s(16)
 }
 
 fn draw_candidate(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let y0 = page_header(app, dc, x0, y0, w);
-    let mut cols = app.cols(x0, y0, w);
+    let mut col = app.column(x0, y0, w);
 
-    // 左：布局与字体、文字与外观；右：显示内容、内边距与间距。
+    // 单栏：布局与字体 → 文字与外观 → 显示内容 → 内边距与间距。
     let layout_h = app.card_h(3);
-    let (x, cy0, col_w) = cols.put(0, layout_h);
+    let (x, cy0, col_w) = col.next(layout_h);
     let cy = app.card(dc, x, cy0, col_w, layout_h, "布局与字体", "");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
@@ -3805,7 +4126,7 @@ fn draw_candidate(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     );
 
     let text_h = app.card_h(3);
-    let (x, cy0, col_w) = cols.put(0, text_h);
+    let (x, cy0, col_w) = col.next(text_h);
     let cy = app.card(dc, x, cy0, col_w, text_h, "文字与外观", "");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
@@ -3814,7 +4135,7 @@ fn draw_candidate(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     app.row_slider(dc, lx, cy + app.s(ROW_H) * 2, inner, "圆角", "0 为直角", Id::CornerRadius, app.cfg.appearance.corner_radius as i32, 0, 24, " px");
 
     let show_h = app.card_h(2);
-    let (x, cy0, col_w) = cols.put(1, show_h);
+    let (x, cy0, col_w) = col.next(show_h);
     let cy = app.card(dc, x, cy0, col_w, show_h, "显示内容", "");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
@@ -3822,7 +4143,7 @@ fn draw_candidate(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     app.row_toggle(dc, lx, cy + app.s(ROW_H), inner, "显示候选注释", "拼音或来源提示", Id::SwitchComment, app.cfg.appearance.show_comment);
 
     let space_h = app.card_h(4);
-    let (x, cy0, col_w) = cols.put(1, space_h);
+    let (x, cy0, col_w) = col.next(space_h);
     let cy = app.card(dc, x, cy0, col_w, space_h, "内边距与间距", "数值按显示器 DPI 缩放");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
@@ -3831,55 +4152,38 @@ fn draw_candidate(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     app.row_slider(dc, lx, cy + app.s(ROW_H) * 2, inner, "最小宽度", "", Id::MinWidth, app.cfg.appearance.cand_min_width as i32, 60, 300, " px");
     app.row_slider(dc, lx, cy + app.s(ROW_H) * 3, inner, "横排间距", "仅横排排列时生效", Id::CandGap, app.cfg.appearance.cand_gap as i32, 0, 48, " px");
 
-    cols.bottom() + app.s(10)
+    col.bottom() + app.s(16)
 }
 
 fn draw_status(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
-    let t = app.theme.clone();
-    let gap = app.s(COL_GAP);
     let y0 = page_header(app, dc, x0, y0, w);
-    let mut cols = app.cols(x0, y0, w);
+    let mut col = app.column(x0, y0, w);
 
     // 状态栏开关 + 边距
     let status_h = app.card_h(2);
-    let (x, cy0, col_w) = cols.put(0, status_h);
+    let (x, cy0, col_w) = col.next(status_h);
     let cy = app.card(dc, x, cy0, col_w, status_h, "状态栏", "贴在屏幕右下角的那一条");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
     app.row_toggle(dc, lx, cy, inner, "显示状态栏", "关闭后只能靠快捷键切换", Id::SwitchStatus, app.cfg.appearance.show_status_bar);
     app.row_slider(dc, lx, cy + app.s(ROW_H), inner, "距右下角边距", "", Id::BarMargin, app.cfg.appearance.bar_margin as i32, 0, 40, " px");
 
-    // 皮肤资源说明（点击资源卡片会导出到皮肤目录）
-    let help_h = app.card_h_inner(app.s(84));
-    let (x, cy0, col_w) = cols.put(1, help_h);
-    let cy = app.card(dc, x, cy0, col_w, help_h, "皮肤资源", "点任意一项导出并打开文件");
-    let lx = x + app.s(18);
-    let lines = [
-        "资源是 *.bin：8 字节头 + BGRA 像素。",
-        "图标只用 alpha 通道，按主题色着色。",
-        "改完点「关于与维护 → 重载配置」即时生效。",
-    ];
-    for (i, line) in lines.iter().enumerate() {
-        unsafe {
-            text(
-                dc,
-                RECT { left: lx, top: cy + i as i32 * app.s(26), right: x + col_w - app.s(18), bottom: cy + i as i32 * app.s(26) + app.s(24) },
-                line,
-                app.font_small,
-                t.text3,
-                DT_LEFT,
-                true,
-            );
-        }
-    }
+    col.bottom() + app.s(16)
+}
 
-    // 皮肤中心：整行 6 列缩略图（11 份资源 = 2 行），下面一排操作。
+/// 皮肤中心：界面资源缩略图与皮肤包导入导出。
+fn draw_skin(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let t = app.theme.clone();
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
+
+    // 皮肤中心：6 列缩略图（11 份资源 = 2 行），下面一排操作。
     let skin_inner = app.s(2 * 96 + 8 + 12 + 34);
     let skin_h = app.card_h_inner(skin_inner);
-    let sy = cols.bottom() + gap;
-    let cy = app.card(dc, x0, sy, w, skin_h, "皮肤中心", "点击资源导出到皮肤目录");
-    let inner = w - app.s(36);
-    let lx = x0 + app.s(18);
+    let (x, sy, col_w) = col.next(skin_h);
+    let cy = app.card(dc, x, sy, col_w, skin_h, "皮肤中心", "点击资源导出到皮肤目录");
+    let inner = col_w - app.s(36);
+    let lx = x + app.s(18);
     let cols_n = 6;
     let cell_gap = app.s(8);
     let cell_w = (inner - cell_gap * (cols_n - 1)) / cols_n;
@@ -3944,37 +4248,79 @@ fn draw_status(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     app.button(dc, Id::SkinRestore, actions[2], "恢复内置皮肤", false);
     app.button(dc, Id::OpenSkins, actions[3], "打开皮肤目录", false);
 
-    sy + skin_h + app.s(10)
+    // 皮肤资源说明（点击资源卡片会导出到皮肤目录）：放在皮肤中心之后，作为阅读注释
+    let help_h = app.card_h_inner(app.s(84));
+    let (x, cy0, col_w) = col.next(help_h);
+    let cy = app.card(dc, x, cy0, col_w, help_h, "皮肤资源", "点任意一项导出并打开文件");
+    let lx = x + app.s(18);
+    let lines = [
+        "资源是 *.bin：8 字节头 + BGRA 像素。",
+        "图标只用 alpha 通道，按主题色着色。",
+        "改完点「维护与备份 → 重载配置」即时生效。",
+    ];
+    for (i, line) in lines.iter().enumerate() {
+        unsafe {
+            text(
+                dc,
+                RECT { left: lx, top: cy + i as i32 * app.s(26), right: x + col_w - app.s(18), bottom: cy + i as i32 * app.s(26) + app.s(24) },
+                line,
+                app.font_small,
+                t.text3,
+                DT_LEFT,
+                true,
+            );
+        }
+    }
+
+    col.bottom() + app.s(16)
 }
+
 fn draw_dict(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let t = app.theme.clone();
-    let gap = app.s(COL_GAP);
     let y0 = page_header(app, dc, x0, y0, w);
-    let mut cols = app.cols(x0, y0, w);
+    let mut col = app.column(x0, y0, w);
 
-    // 左栏：统计 → 上游更新 → 细胞词库
-    let stats_h = app.card_h_inner(app.s(3 * 36));
-    let (x, cy0, col_w) = cols.put(0, stats_h);
+    // 单栏：统计 → 上游更新 → 用户词库 → 导入词库 → 细胞词库
+    let stats_h = app.card_h_inner(app.s(64));
+    let (x, cy0, col_w) = col.next(stats_h);
     let cy = app.card(dc, x, cy0, col_w, stats_h, "词库统计", "");
+    let inner = col_w - app.s(36);
+    let lx = x + app.s(18);
     let rows = [
         ("自定义短语", format!("{} 条", app.stats.custom_phrase_count)),
         ("词库数据", format!("约 {:.0} MB", app.stats.table_size_mb)),
         ("用户词典", if app.stats.user_dict_exists { "已启用".to_string() } else { "未创建".to_string() }),
     ];
-    let mut fy = cy;
-    for (k, v) in rows {
-        let kr = RECT { left: x + app.s(18), top: fy, right: x + col_w / 2, bottom: fy + app.s(30) };
-        let vr = RECT { left: x + col_w / 2, top: fy, right: x + col_w - app.s(18), bottom: fy + app.s(30) };
-        unsafe {
-            text(dc, kr, k, app.font, t.text2, DT_LEFT, true);
-            text(dc, vr, &v, app.font_bold, t.text, DT_RIGHT, true);
+    let mcw = inner / 3;
+    for (i, (k, v)) in rows.iter().enumerate() {
+        let mx = lx + i as i32 * mcw;
+        if i > 0 {
+            if let Some(g) = unsafe { Gfx::new(dc) } {
+                unsafe {
+                    g.fill_round(
+                        RECT {
+                            left: mx - app.s(8),
+                            top: cy + app.s(8),
+                            right: mx - app.s(7),
+                            bottom: cy + app.s(56),
+                        },
+                        0,
+                        t.divider,
+                    );
+                }
+            }
         }
-        fy += app.s(36);
+        let kr = RECT { left: mx, top: cy + app.s(2), right: mx + mcw - app.s(16), bottom: cy + app.s(22) };
+        let vr = RECT { left: mx, top: cy + app.s(22), right: mx + mcw - app.s(16), bottom: cy + app.s(54) };
+        unsafe {
+            text(dc, kr, k, app.font_small, t.text3, DT_LEFT, true);
+            text(dc, vr, v, app.font_bold, t.text, DT_LEFT, true);
+        }
     }
 
     // 上游词库更新：一颗按钮走完（下载→校验→部署），校验不过不动本机词库；另留回滚
     let up_h = app.card_h_inner(app.s(24 + 10 + 34));
-    let (x, cy0, col_w) = cols.put(0, up_h);
+    let (x, cy0, col_w) = col.next(up_h);
     let cy = app.card(dc, x, cy0, col_w, up_h, "上游词库更新", "");
     let st = &app.dict_state;
     let line = format!(
@@ -3986,21 +4332,28 @@ fn draw_dict(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         text(dc, RECT { left: x + app.s(18), top: cy, right: x + col_w - app.s(18), bottom: cy + app.s(24) }, &line, app.font_small, t.text2, DT_LEFT, true);
     }
     let inner = col_w - app.s(36);
-    let btns = app.btn_row(x + app.s(18), cy + app.s(34), inner, 2, 34);
+    let btns = app.btn_strip(x + app.s(18), cy + app.s(34), inner, 2, 34, 150);
     app.button(dc, Id::DictUpdateOne, btns[0], "更新词库", true);
     app.button(dc, Id::DictRollback, btns[1], "回滚上次", false);
 
-    // 用户词库：备份 / 导出 / 恢复 / 清空。
-    // （这几个按钮以前只有处理函数、没有画出来：`BackupNow`/`Restore`/`BackupRow`/
-    //  `ExportUserDict` 在界面上根本点不到。）
+    col.bottom() + app.s(16)
+}
+
+/// 用户词库：备份 / 导出 / 恢复 / 清空。
+fn draw_user_dict(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
+
+    // 这几个按钮以前只有处理函数、没有画出来：
+    // `BackupNow`/`Restore`/`BackupRow`/`ExportUserDict` 在界面上根本点不到。
     let list_h = app.s(96);
-    let user_inner = app.s(34 + 10) + list_h + app.s(10 + 34 + 10 + 34);
+    let user_inner = app.s(34 + 10) + list_h + app.s(10 + 34);
     let user_h = app.card_h_inner(user_inner);
-    let (x, cy0, col_w) = cols.put(0, user_h);
+    let (x, cy0, col_w) = col.next(user_h);
     let cy = app.card(dc, x, cy0, col_w, user_h, "用户词库", "备份 / 导出 / 恢复 / 清空");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
-    let btns = app.btn_row(lx, cy, inner, 2, 34);
+    let btns = app.btn_strip(lx, cy, inner, 2, 34, 160);
     app.button(dc, Id::BackupNow, btns[0], "备份当前词库", true);
     app.button(dc, Id::ExportUserDict, btns[1], "导出用户词库", false);
     // 备份列表（list_backups 已是"最新的在前"，这里只显示最近几条）
@@ -4029,37 +4382,47 @@ fn draw_dict(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         "还没有备份（点上面「备份当前词库」）",
     );
     let ry = ly + list_h + app.s(10);
+    let actions = app.btn_strip(lx, ry, inner, 2, 34, 160);
     app.button(
         dc,
         Id::Restore,
-        RECT { left: lx, top: ry, right: lx + inner, bottom: ry + app.s(34) },
+        actions[0],
         "恢复选中的备份",
         false,
     );
-    let dy = ry + app.s(44);
     app.button_danger(
         dc,
         Id::ClearUserDict,
-        RECT { left: lx, top: dy, right: lx + inner, bottom: dy + app.s(34) },
+        actions[1],
         "清空用户词库",
     );
 
-    // 右栏：导入词库（批量通道，低优先级）
+    col.bottom() + app.s(16)
+}
+
+/// 导入与扩展：导入 txt / 搜狗词库、导出与细胞词库。
+fn draw_dict_ext(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let t = app.theme.clone();
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
+
+    // 导入词库（批量通道，低优先级）
     let import_h = app.card_h_inner(app.s(34 + 8 + 34 + 10));
-    let (x, cy0, col_w) = cols.put(1, import_h);
+    let (x, cy0, col_w) = col.next(import_h);
     let cy = app.card(dc, x, cy0, col_w, import_h, "导入词库", "支持 txt / 搜狗 .scel，低优先级");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
-    let btns = app.btn_row(lx, cy, inner, 2, 34);
+    let btns = app.btn_strip(lx, cy, inner, 2, 34, 168);
     app.button(dc, Id::DictImport, btns[0], "导入词库…", true);
     app.button(dc, Id::DictImportDir, btns[1], "导入整个文件夹…", false);
     let by = cy + app.s(42);
-    app.button(dc, Id::ImportDictExport, RECT { left: lx, top: by, right: lx + (inner - app.s(8)) / 2, bottom: by + app.s(34) }, "导出词库", false);
+    let export_r = app.btn_strip(lx, by, inner, 1, 34, 160)[0];
+    app.button(dc, Id::ImportDictExport, export_r, "导出词库", false);
     unsafe {
         let info = format!("已导入 {} 条（低优先级）", app.stats.imported_count);
         text(
             dc,
-            RECT { left: lx + (inner - app.s(8)) / 2 + app.s(8), top: by, right: lx + inner, bottom: by + app.s(34) },
+            RECT { left: export_r.right + app.s(12), top: by, right: lx + inner, bottom: by + app.s(34) },
             &info,
             app.font_small,
             t.text3,
@@ -4068,21 +4431,19 @@ fn draw_dict(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         );
     }
 
-    // 用户词库备份 / 恢复已并入“导入词库 / 导出词库”，不再单独提供一张卡。
-
     // 细胞词库：整行 6 列（26 项 = 5 行），比挤在半栏里少滚一屏
     let cell_cols = 6i32;
     let rows = ((app.cells.len() as i32 + cell_cols - 1) / cell_cols).max(1);
     let cell_h = app.card_h_inner(app.s(rows * 28 + 8 + 34));
-    let cell_top = cols.bottom() + gap;
     let cell_desc = if app.cell_dirty {
         "有改动：点「应用」重建索引（约 1~3 分钟）"
     } else {
         "专业词库，按需勾选后点「应用」"
     };
-    let cy = app.card(dc, x0, cell_top, w, cell_h, "细胞词库", cell_desc);
-    let inner = w - app.s(36);
-    let lx = x0 + app.s(18);
+    let (x, cell_top, col_w) = col.next(cell_h);
+    let cy = app.card(dc, x, cell_top, col_w, cell_h, "细胞词库", cell_desc);
+    let inner = col_w - app.s(36);
+    let lx = x + app.s(18);
     let cell_gap = app.s(8);
     let cw = (inner - cell_gap * (cell_cols - 1)) / cell_cols;
     let items: Vec<(String, bool)> = app.cells.iter().map(|c| (c.label.clone(), c.enabled)).collect();
@@ -4100,7 +4461,7 @@ fn draw_dict(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let by = cy + app.s(rows * 28 + 8);
     app.button(dc, Id::CellApply, RECT { left: lx, top: by, right: lx + app.s(120), bottom: by + app.s(34) }, "应用", true);
 
-    cell_top + cell_h + app.s(10)
+    col.bottom() + app.s(16)
 }
 
 fn draw_phrases(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
@@ -4237,20 +4598,149 @@ fn draw_phrases(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         );
     }
 
-    y0 + card_h + app.s(10)
+    y0 + card_h + app.s(16)
 }
 
-fn draw_about(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+/// 快捷键：按键速查与状态栏操作入口。
+fn draw_shortcuts(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let t = app.theme.clone();
-    let gap = app.s(COL_GAP);
     let y0 = page_header(app, dc, x0, y0, w);
-    let mut cols = app.cols(x0, y0, w);
+    let mut col = app.column(x0, y0, w);
 
-    // 左栏：维护 → 备份与诊断 → 更新；右栏：快捷键。两栏高度接近。
-    let mcols = if cols.w > app.s(400) { 3 } else { 2 };
+    // 快捷键：单列 13 行，按键做成轻量键帽，扫读更快
+    let key_line_h = 36;
+    let kh = app.card_h_inner(app.s(13 * key_line_h));
+    let (rx, ry, col_w) = col.next(kh);
+    let cy = app.card(dc, rx, ry, col_w, kh, "快捷键", "");
+    let lines = [
+        ("Shift", "组合中出拼音"),
+        ("回车", "默认原样上屏（行为可改）"),
+        ("空格", "确认高亮候选词"),
+        ("1-9", "选择对应候选"),
+        ("Ctrl+.", "切换中英标点"),
+        ("Ctrl+数字", "删词后不再出现"),
+        ("Tab / [ ] / - =", "候选翻页"),
+        ("rq / sj / xq", "日期 / 时间 / 星期"),
+        ("v 数字或算式", "大写/进制/算式"),
+        ("← / →", "拼音内逐字移动"),
+        ("状态栏「符号」", "打开/收起符号面板"),
+        ("右键状态栏", "开关菜单"),
+        ("状态栏齿轮", "打开本设置中心"),
+    ];
+    let key_inner = col_w - app.s(36);
+    let lx = rx + app.s(18);
+    let kw = app.s(168);
+    let chip_bg = if t.dark { t.field } else { t.hover };
+    for (i, (k, v)) in lines.iter().enumerate() {
+        let fy = cy + i as i32 * app.s(key_line_h);
+        let kr = RECT {
+            left: lx,
+            top: fy + app.s(4),
+            right: lx + kw,
+            bottom: fy + app.s(30),
+        };
+        let vr = RECT {
+            left: lx + kw + app.s(16),
+            top: fy,
+            right: lx + key_inner,
+            bottom: fy + app.s(key_line_h),
+        };
+        unsafe {
+            if let Some(g) = Gfx::new(dc) {
+                g.fill_round(kr, R_ROW, chip_bg);
+                g.stroke_round(kr, R_ROW, t.border, 1.0);
+            }
+            text(
+                dc,
+                RECT { left: kr.left + app.s(10), top: kr.top, right: kr.right - app.s(8), bottom: kr.bottom },
+                k,
+                app.font_bold,
+                t.text2,
+                DT_LEFT,
+                true,
+            );
+            text(dc, vr, v, app.font_small, t.text2, DT_LEFT, true);
+        }
+    }
+
+    col.bottom() + app.s(16)
+}
+
+/// 输入统计：上屏字数、输入速度与使用天数。
+fn draw_stats(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let t = app.theme.clone();
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
+
+    // 输入统计：3 列 × 2 行指标格 + 右侧清零按钮
+    let sh = app.card_h_inner(app.s(76));
+    let (x, sy, col_w) = col.next(sh);
+    let cy = app.card(dc, x, sy, col_w, sh, "输入统计", "只统计真正上屏的字");
+    let st = app.input_stats.clone();
+    let speed = match st.today_speed_cpm() {
+        Some(v) => format!("{v} 字/分"),
+        None => "—".to_string(),
+    };
+    let rows = [
+        ("今日上屏", format!("{} 字", st.today_chars)),
+        ("今日次数", format!("{} 次", st.today_commits)),
+        ("今日速度", speed),
+        ("打字时长", format!("{} 分钟", st.today_minutes())),
+        ("累计字数", format!("{} 字", st.total_chars)),
+        ("使用天数", format!("{} 天", st.days)),
+    ];
+    let inner = col_w - app.s(36);
+    let lx = x + app.s(18);
+    let reset_w = app.s(110);
+    let metrics_w = inner - reset_w - app.s(16);
+    let cw = metrics_w / 3;
+    for (i, (k, v)) in rows.iter().enumerate() {
+        let c = (i % 3) as i32;
+        let r = (i / 3) as i32;
+        let bx = lx + c * cw;
+        let top = cy + r * app.s(38);
+        unsafe {
+            if c > 0 {
+                if let Some(g) = Gfx::new(dc) {
+                    g.fill_round(
+                        RECT {
+                            left: bx - app.s(8),
+                            top: cy + app.s(4),
+                            right: bx - app.s(7),
+                            bottom: cy + app.s(72),
+                        },
+                        0,
+                        t.divider,
+                    );
+                }
+            }
+            let kr = RECT { left: bx, top: top + app.s(2), right: bx + cw - app.s(14), bottom: top + app.s(20) };
+            let vr = RECT { left: bx, top: top + app.s(19), right: bx + cw - app.s(14), bottom: top + app.s(37) };
+            text(dc, kr, k, app.font_small, t.text3, DT_LEFT, true);
+            text(dc, vr, v, app.font_bold, t.text, DT_LEFT, true);
+        }
+    }
+    app.button(
+        dc,
+        Id::StatsReset,
+        RECT { left: lx + inner - reset_w, top: cy + app.s(21), right: lx + inner, bottom: cy + app.s(55) },
+        "清零统计",
+        false,
+    );
+
+    col.bottom() + app.s(16)
+}
+
+/// 维护与备份：目录、恢复默认、诊断包与配置备份。
+fn draw_maintenance(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
+
+    // 单栏：维护 → 备份与诊断
+    let mcols = if w >= app.s(360) { 4 } else { 2 };
     let mrows = (7 + mcols - 1) / mcols;
     let mh = app.card_h_inner(app.s(mrows * 42 - 8));
-    let (x, cy0, col_w) = cols.put(0, mh);
+    let (x, cy0, col_w) = col.next(mh);
     let engine = if app.engine_ready { "引擎就绪" } else { "引擎加载中" };
     let cy = app.card(dc, x, cy0, col_w, mh, "维护", engine);
     let inner = col_w - app.s(36);
@@ -4269,9 +4759,7 @@ fn draw_about(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     {
         let bx = x + app.s(18) + ((i as i32) % mcols) * (bw + app.s(8));
         let by = cy + ((i as i32) / mcols) * app.s(42);
-        // 最后一颗「重新部署」跨满整行：7 个按钮按 3 列排会剩一个孤儿，拉通更整齐
-        let right = if i == 6 { x + col_w - app.s(18) } else { bx + bw };
-        let r = RECT { left: bx, top: by, right, bottom: by + app.s(34) };
+        let r = RECT { left: bx, top: by, right: bx + bw, bottom: by + app.s(34) };
         // 清空日志 / 恢复默认设置是"会丢东西"的操作，用危险样式（中性底 + 红字）
         if matches!(id, Id::ClearLogs | Id::ResetAll) {
             app.button_danger(dc, *id, r, label);
@@ -4280,11 +4768,11 @@ fn draw_about(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         }
     }
 
-    let dh = app.card_h_inner(app.s(2 * 42 - 8));
-    let (x, cy0, col_w) = cols.put(0, dh);
+    let dh = app.card_h_inner(app.s(34));
+    let (x, cy0, col_w) = col.next(dh);
     let cy = app.card(dc, x, cy0, col_w, dh, "备份与诊断", "导出诊断包与设置 · 恢复皮肤");
     let inner = col_w - app.s(36);
-    let btns = app.btn_row(x + app.s(18), cy, inner, 2, 34);
+    let btns = app.btn_row(x + app.s(18), cy, inner, 4, 34);
     for (i, (id, label)) in [
         (Id::DiagExport, "导出诊断包"),
         (Id::ConfigExport, "导出全部设置"),
@@ -4294,113 +4782,43 @@ fn draw_about(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     .iter()
     .enumerate()
     {
-        let r = btns[i % 2];
-        let r = RECT { top: r.top + ((i as i32) / 2) * app.s(42), bottom: r.bottom + ((i as i32) / 2) * app.s(42), ..r };
-        app.button(dc, *id, r, label, false);
+        app.button(dc, *id, btns[i], label, false);
     }
 
-    let uh = app.card_h_inner(app.s(2 * 42 - 8));
-    let (x, cy0, col_w) = cols.put(0, uh);
+    col.bottom() + app.s(16)
+}
+
+/// 更新与关于：检查新版本、下载安装与引擎版本。
+fn draw_update_about(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
+    let t = app.theme.clone();
+    let y0 = page_header(app, dc, x0, y0, w);
+    let mut col = app.column(x0, y0, w);
+
+    // 更新
+    let uh = app.card_h_inner(app.s(34));
+    let (x, cy0, col_w) = col.next(uh);
     let cy = app.card(dc, x, cy0, col_w, uh, "更新", "检查新版本 · 下载安装");
     let inner = col_w - app.s(36);
-    let btns = app.btn_row(x + app.s(18), cy, inner, 2, 34);
+    let btns = app.btn_strip(x + app.s(18), cy, inner, 3, 34, 160);
     app.button(dc, Id::UpdateCheck, btns[0], "检查更新", true);
     app.button(dc, Id::Update, btns[1], "打开下载页", false);
-    app.button(dc, Id::UpdateInstall, RECT { left: btns[0].left, top: cy + app.s(42), right: btns[0].right, bottom: cy + app.s(76) }, "下载并安装", false);
+    app.button(dc, Id::UpdateInstall, btns[2], "下载并安装", false);
 
-    // 快捷键：宽卡分两列（7 + 6 行），窄卡单列 13 行
-    let wide_keys = cols.w > app.s(600);
-    let key_rows = if wide_keys { 7 } else { 13 };
-    let kh = app.card_h_inner(app.s(key_rows * 34));
-    let (rx, ry, col_w) = cols.put(1, kh);
-    let cy = app.card(dc, rx, ry, col_w, kh, "快捷键", "");
-    let lines = [
-        ("Shift", "组合中出拼音"),
-        ("回车", "默认原样上屏（行为可改）"),
-        ("空格", "确认高亮候选词"),
-        ("1-9", "选择对应候选"),
-        ("Ctrl+.", "切换中英标点"),
-        ("Ctrl+数字", "删词后不再出现"),
-        ("Tab / [ ] / - =", "候选翻页"),
-        ("rq / sj / xq", "日期 / 时间 / 星期"),
-        ("v 数字或算式", "大写/进制/算式"),
-        ("← / →", "拼音内逐字移动"),
-        ("状态栏「符号」", "打开/收起符号面板"),
-        ("右键状态栏", "开关菜单"),
-        ("状态栏齿轮", "打开本设置中心"),
-    ];
-    let key_inner = col_w - app.s(36);
-    let half = (key_inner - app.s(24)) / 2;
-    for (i, (k, v)) in lines.iter().enumerate() {
-        let col = if wide_keys { (i / 7) as i32 } else { 0 };
-        let row = if wide_keys { (i % 7) as i32 } else { i as i32 };
-        let bx = rx + app.s(18) + col * (half + app.s(24));
-        let fy = cy + row * app.s(34);
-        let kw = if wide_keys { app.s(108) } else { app.s(132) };
-        let kr = RECT { left: bx, top: fy, right: bx + kw, bottom: fy + app.s(28) };
-        let vr = RECT {
-            left: bx + kw,
-            top: fy,
-            right: if wide_keys { bx + half } else { rx + col_w - app.s(18) },
-            bottom: fy + app.s(28),
-        };
-        unsafe {
-            text(dc, kr, k, app.font_bold, t.text, DT_LEFT, true);
-            text(dc, vr, v, app.font_small, t.text2, DT_LEFT, true);
-        }
-    }
-
-    // 输入统计：整行 6 项 + 右侧清零按钮（放两列卡片下面太挤，铺满一行反而清爽）
-    let sy = cols.bottom() + gap;
-    let sh = app.card_h_inner(app.s(46));
-    let cy = app.card(dc, x0, sy, w, sh, "输入统计", "只统计真正上屏的字");
-    let st = app.input_stats.clone();
-    let speed = match st.today_speed_cpm() {
-        Some(v) => format!("{v} 字/分"),
-        None => "—".to_string(),
-    };
-    let rows = [
-        ("今日上屏", format!("{} 字", st.today_chars)),
-        ("今日次数", format!("{} 次", st.today_commits)),
-        ("今日速度", speed),
-        ("打字时长", format!("{} 分钟", st.today_minutes())),
-        ("累计字数", format!("{} 字", st.total_chars)),
-        ("使用天数", format!("{} 天", st.days)),
-    ];
-    let reset_w = app.s(110);
-    let metrics_w = w - app.s(36) - reset_w - app.s(12);
-    let cw = metrics_w / 6;
-    for (i, (k, v)) in rows.iter().enumerate() {
-        let bx = x0 + app.s(18) + i as i32 * cw;
-        let kr = RECT { left: bx, top: cy, right: bx + cw - app.s(8), bottom: cy + app.s(20) };
-        let vr = RECT { left: bx, top: cy + app.s(18), right: bx + cw - app.s(8), bottom: cy + app.s(44) };
-        unsafe {
-            text(dc, kr, k, app.font_small, t.text3, DT_LEFT, true);
-            text(dc, vr, v, app.font_bold, t.text, DT_LEFT, true);
-        }
-    }
-    app.button(
-        dc,
-        Id::StatsReset,
-        RECT { left: x0 + w - app.s(18) - reset_w, top: cy + app.s(4), right: x0 + w - app.s(18), bottom: cy + app.s(38) },
-        "清零统计",
-        false,
-    );
-
-    // 关于：版本信息铺一整行（塞进左/右栏会打破「维护」与「快捷键」的高度平衡）。
-    // librime 版本在 App::create 里直接问 rime.dll，不依赖引擎是否已经初始化。
-    let ay = sy + sh + gap;
+    // 关于：版本、输入引擎与许可
     let ah = app.card_h_inner(app.s(46));
-    let cy = app.card(dc, x0, ay, w, ah, "关于", "版本与开源组件");
+    let (x, ay, col_w) = col.next(ah);
+    let cy = app.card(dc, x, ay, col_w, ah, "关于", "版本与开源组件");
     let lv = app.librime_version.clone();
     let about = [
         ("迅音输入法", env!("CARGO_PKG_VERSION").to_string()),
         ("输入引擎", format!("librime {lv}")),
         ("引擎许可", "LGPL-3.0".to_string()),
     ];
-    let cw = (w - app.s(36)) / about.len() as i32;
+    let inner = col_w - app.s(36);
+    let lx = x + app.s(18);
+    let cw = inner / about.len() as i32;
     for (i, (k, v)) in about.iter().enumerate() {
-        let bx = x0 + app.s(18) + i as i32 * cw;
+        let bx = lx + i as i32 * cw;
         let kr = RECT { left: bx, top: cy, right: bx + cw - app.s(8), bottom: cy + app.s(20) };
         let vr = RECT { left: bx, top: cy + app.s(18), right: bx + cw - app.s(8), bottom: cy + app.s(44) };
         unsafe {
@@ -4409,7 +4827,7 @@ fn draw_about(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         }
     }
 
-    ay + ah + app.s(10)
+    col.bottom() + app.s(16)
 }
 #[cfg(test)]
 mod tests {
@@ -4424,21 +4842,27 @@ mod tests {
         assert_eq!(argb_to_colorref(0xFFFF_FFFF), 0x00FF_FFFF);
     }
 
-    /// 窄窗单栏时，put(1, ..) 也要落到唯一一栏，并使用整行宽度。
+    /// 单栏始终使用整行宽度，按调用顺序自上而下推进。
     #[test]
-    fn single_column_uses_full_width() {
-        let mut c = Cols::new(100, 50, 1200, 16, true);
-        let (x, y, w) = c.put(1, 100);
-        assert_eq!((x, y, w), (100, 50, 1200));
-        let (_, y2, _) = c.put(0, 40);
+    fn column_stacks_all_cards_vertically() {
+        let mut c = Column::new(100, 50, 780, 16);
+        let (x, y, w) = c.next(100);
+        assert_eq!((x, y, w), (100, 50, 780));
+        let (_, y2, w2) = c.next(40);
         assert_eq!(y2, 50 + 100 + 16);
+        assert_eq!(w2, 780);
+        assert_eq!(c.bottom(), 50 + 100 + 16 + 40);
     }
 
-    /// 两栏时第二栏的起点 = 第一栏宽度 + 间距。
+    /// 宽窗下内容封顶并居中；窄窗下跟随收缩、不越过两侧最小边距。
     #[test]
-    fn two_columns_place_second_column_right() {
-        let c = Cols::new(0, 0, 1000, 20, false);
-        assert_eq!(c.w, 490);
-        assert_eq!(c.x, [0, 510]);
+    fn single_column_is_capped_and_centered() {
+        let (x, w) = single_column_geom(228, 1080, 780, 28);
+        assert_eq!(w, 780);
+        assert_eq!(x, 264);
+        // 窗口变窄：宽度跟随可用空间收缩，左边贴住最小边距
+        let (x, w) = single_column_geom(228, 900, 780, 28);
+        assert_eq!(w, 900 - 228 - 56);
+        assert_eq!(x, 228 + 28);
     }
 }

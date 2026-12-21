@@ -8,6 +8,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone)]
 pub struct Core {
     engine: Arc<Mutex<RimeEngine>>,
     pub shared_data_dir: PathBuf,
@@ -387,11 +388,12 @@ impl Core {
     pub fn schemas(&self) -> Vec<(String, String)> {
         // 以“数据目录里实际存在的方案”为准，顺序沿用已保存清单；引擎列表只用来
         // 补显示名。引擎注册表要等完整部署后才刷新，升级后只信它会少一个方案。
-        let engine_list = self
-            .engine
-            .lock()
-            .map(|e| e.get_schema_list())
-            .unwrap_or_default();
+        // 引擎后台部署期间会长时间持有锁；界面查询方案列表绝不能随之卡住。
+        // 抢不到锁时退回只读文件里的方案清单（它们才是“已安装方案”的权威来源）。
+        let engine_list = match self.engine.try_lock() {
+            Ok(e) => e.get_schema_list(),
+            Err(_) => Vec::new(),
+        };
         let installed = xunyin_rime::schema_list::installed(
             &self.shared_data_dir,
             &self.user_data_dir,
@@ -2159,8 +2161,8 @@ mod tests {
 
     #[test]
     fn version_tuple_orders_patch_versions() {
-        assert!(version_tuple("0.1.93") > version_tuple("0.1.91"));
-        assert_eq!(version_tuple("v0.1.93"), Some((0, 1, 93)));
+        assert!(version_tuple("0.1.94") > version_tuple("0.1.93"));
+        assert_eq!(version_tuple("v0.1.94"), Some((0, 1, 94)));
         assert_eq!(version_tuple("not-a-version"), None);
     }
 
