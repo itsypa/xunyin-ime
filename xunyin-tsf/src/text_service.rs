@@ -833,12 +833,14 @@ impl TextService_Impl {
                     ("full_shape".into(), cfg.input.full_shape),
                     ("ascii_punct".into(), cfg.input.ascii_punct),
                     ("simplification".into(), true),
+                    ("private_mode".into(), cfg.input.private_mode),
                 ]);
                 eng.set_default_options(vec![
                     ("full_shape".into(), cfg.input.full_shape),
                     ("ascii_punct".into(), cfg.input.ascii_punct),
                     ("ascii_mode".into(), cfg.input.ascii_mode),
                     ("simplification".into(), true),
+                    ("private_mode".into(), cfg.input.private_mode),
                 ]);
                 // 默认方案/每页候选数变更：销毁会话，让下一次按键按新配置重建
                 // （page_size 来自 schema 配置，部署完成后新建会话即生效）。

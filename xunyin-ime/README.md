@@ -136,4 +136,4 @@ powershell -File tools\pack-installer.ps1 -Arch both
 ## 已知限制
 
 - 标点映射按标准美式键盘布局（QWERTY）
-- x64 与 x86 版内置同一版本 librime（1.18.0，上游 Windows-msvc 预编译产物），功能一致
+- x64 与 x86 版内置同一版本 librime（1.19.0，上游 Windows-msvc 预编译产物），功能一致

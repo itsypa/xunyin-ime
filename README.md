@@ -134,7 +134,7 @@ TSF/服务与设置中心 → 打包 x64 安装包与便携 zip → 发布 Relea
 
 ## 第三方
 
-- [Rime/librime](https://github.com/rime/librime) 1.18.0（LGPL）与内置 Rime 词库数据，见
+- [Rime/librime](https://github.com/rime/librime) 1.19.0（LGPL）与内置 Rime 词库数据，见
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - 安装器派生自 [huanfeng/wind-installer](https://github.com/huanfeng/wind-installer)，本地改动见
   [installer/PATCHES.md](installer/PATCHES.md)。

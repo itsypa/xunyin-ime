@@ -340,6 +340,7 @@ enum Id {
     SegPunct,
     SegAscii,
     SwitchLearn,
+    SwitchPrivate,
     SwitchIndex,
     SwitchStatus,
     PageSize,
@@ -2163,6 +2164,10 @@ impl App {
                 self.cfg.input.enable_user_dict = !self.cfg.input.enable_user_dict;
                 self.mark_dirty();
             }
+            Id::SwitchPrivate => {
+                self.cfg.input.private_mode = !self.cfg.input.private_mode;
+                self.mark_dirty();
+            }
             Id::SwitchIndex => {
                 self.cfg.appearance.show_index = !self.cfg.appearance.show_index;
                 self.mark_dirty();
@@ -3652,13 +3657,14 @@ fn draw_input(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
         app.row_toggle(dc, lx, cy + app.s(ROW_H) * i as i32, inner, label, desc, id, on);
     }
 
-    let assist = app.card_h(3);
+    let assist = app.card_h(4);
     let (x, cy0, col_w) = cols.put(1, assist);
     let cy = app.card(dc, x, cy0, col_w, assist, "学习与快捷", "");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
     for (i, (label, desc, id, on)) in [
         ("用户词典自学习", "记住新词与词频", Id::SwitchLearn, app.cfg.input.enable_user_dict),
+        ("隐私模式", "不记录学习与词频", Id::SwitchPrivate, app.cfg.input.private_mode),
         ("词语联想", "上屏后提示下一个词", Id::SwitchAssoc, app.cfg.input.enable_assoc),
         ("快捷输入", "rq / sj / v 算式", Id::SwitchQuick, app.cfg.input.enable_quick_input),
     ]

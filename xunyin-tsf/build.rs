@@ -25,7 +25,6 @@ fn main() {
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from(&out_dir));
     let dll_src = rime_dir.join("rime.dll");
-    let dll_dst = profile_dir.join("rime.dll");
     if dll_src.exists() {
         // 运行时 DLL 搜索只认 exe 所在目录 / PATH，不会去父目录找：
         //  - target/debug            -> xunyin_tsf.dll 及设置中心
@@ -37,14 +36,31 @@ fn main() {
             profile_dir.join("deps"),
             std::path::PathBuf::from(&out_dir),
         ] {
-            std::fs::create_dir_all(&dst_dir).ok();
-            let _ = std::fs::copy(&dll_src, dst_dir.join("rime.dll"));
+            sync_dll(&dll_src, &dst_dir.join("rime.dll"));
         }
         println!("cargo:rerun-if-changed={}", dll_src.display());
     }
-    println!("cargo:rerun-if-changed={}", dll_dst.display());
+    println!("cargo:rerun-if-changed={}", profile_dir.join("rime.dll").display());
 }
 
-// 强制重新链接：librime 升级后需要重新拷贝 rime.dll
-// relink 20260925
-// relink after librime rollback
+fn sync_dll(src: &std::path::Path, dst: &std::path::Path) {
+    if let (Ok(src_bytes), Ok(dst_bytes)) = (std::fs::read(src), std::fs::read(dst)) {
+        if src_bytes == dst_bytes {
+            return;
+        }
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    if let Err(first_err) = std::fs::copy(src, dst) {
+        // 目标可能是只读或被占用；删掉后重试一次，仍失败则终止构建。
+        let _ = std::fs::remove_file(dst);
+        if let Err(second_err) = std::fs::copy(src, dst) {
+            panic!(
+                "无法把 {} 同步到 {}: {first_err}; 重试: {second_err}（是否被正在运行的进程占用？）",
+                src.display(),
+                dst.display()
+            );
+        }
+    }
+}

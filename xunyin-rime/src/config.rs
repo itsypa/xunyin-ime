@@ -56,6 +56,10 @@ pub struct InputConfig {
     /// 输入逻辑搬进常驻服务后，所有应用共用同一个 librime 会话；打开这个开关
     /// 就等于把"每个应用一份中英状态"的旧行为补回来（服务按宿主进程 pid 记账）。
     pub per_app_mode: bool,
+    /// 隐私模式（librime 1.19.0 新增的 `private_mode` 会话选项）：true=上屏时
+    /// 跳过用户词典学习（不记新词、不调整词频），适合临时输入敏感内容；
+    /// 已有用户词典仍可正常读取用于候选。默认关闭。
+    pub private_mode: bool,
 }
 
 /// 一条自定义标点映射。
@@ -89,6 +93,7 @@ impl Default for InputConfig {
             enable_english: true,
             enable_custom_phrase: true,
             per_app_mode: true,
+            private_mode: false,
         }
     }
 }

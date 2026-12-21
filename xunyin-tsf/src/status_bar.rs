@@ -94,6 +94,7 @@ const CMD_UPDATE: usize = 1176;
 const CMD_RELOAD: usize = 1177;
 const CMD_SKIN_DIR: usize = 1178;
 const CMD_ABOUT: usize = 1179;
+const CMD_PRIVATE: usize = 1180;
 
 const THEME_PRESETS: [(&str, [&str; 8]); 3] = [
     (
@@ -869,6 +870,12 @@ impl StatusBar {
             );
             add(
                 menu,
+                MF_STRING | check(cfg.input.private_mode),
+                CMD_PRIVATE,
+                "隐私模式（不记录学习）",
+            );
+            add(
+                menu,
                 MF_STRING | check(crate::symbol_panel::visible()),
                 CMD_SYM,
                 "符号面板",
@@ -906,6 +913,7 @@ impl StatusBar {
                 CMD_SETTINGS => self.open_settings(),
                 CMD_ABOUT => self.show_about(),
                 CMD_LEARN => self.menu_toggle_learn(),
+                CMD_PRIVATE => self.menu_toggle_private(),
                 CMD_STATUSBAR => self.menu_toggle_status_bar(),
                 CMD_REDEPLOY => {
                     // 重建索引 + 本进程重载 + 通知其他宿主进程重载（无需重启应用）
@@ -1014,6 +1022,26 @@ impl StatusBar {
             cfg.input.enable_user_dict
         );
         self.menu_redeploy("自学习");
+    }
+
+    /// librime 1.19.0 的 `private_mode` 会话选项：切换即生效（不需要重建索引）。
+    /// 服务接管输入时命令服务立即重建引擎读取新配置；否则直接刷新本进程会话选项。
+    fn menu_toggle_private(&self) {
+        let mut cfg = xunyin_rime::config::load_config();
+        cfg.input.private_mode = !cfg.input.private_mode;
+        let _ = xunyin_rime::config::save_config(&cfg);
+        crate::tsf_log!(
+            "status bar menu: 隐私模式 -> {}",
+            cfg.input.private_mode
+        );
+        if crate::svc::ready() {
+            let _ = crate::svc::command("reload");
+        }
+        if let Some(eng) = engine::engine() {
+            if let Ok(mut e) = eng.lock() {
+                e.refresh_options(vec![("private_mode".into(), cfg.input.private_mode)]);
+            }
+        }
     }
 
     fn menu_toggle_status_bar(&self) {

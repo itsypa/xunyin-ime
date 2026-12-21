@@ -2,7 +2,7 @@
 
 use crate::rime_ffi::*;
 use serde::Serialize;
-use std::ffi::{c_char, c_int, CString};
+use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,76 @@ pub fn librime_version() -> Option<String> {
     }
     let api = unsafe { &*api };
     api.get_version.map(|f| unsafe { cstr_to_string(f()) })
+}
+
+/// 当前进程加载的 rime.dll 是否支持 1.19.0 新增的日志回调接口。
+pub fn has_log_handler() -> bool {
+    let api = unsafe { rime_get_api() };
+    if api.is_null() {
+        return false;
+    }
+    let api = unsafe { &*api };
+    api_has_member(api, std::mem::offset_of!(RimeApi, set_log_handler))
+        && api.set_log_handler.is_some()
+}
+
+/// 安装进程级 librime 日志回调（librime 1.19.0+）。传 None 恢复内置日志后端。
+/// 不要求引擎已初始化，可在 RimeSetup 之前调用；老版本 rime.dll 没有这个
+/// 函数表成员时返回 false，调用方沿用内置日志后端即可。
+pub fn set_librime_log_handler(
+    handler: Option<RimeLogHandler>,
+    user_data: *mut c_void,
+) -> bool {
+    let api = unsafe { rime_get_api() };
+    if api.is_null() {
+        return false;
+    }
+    let api = unsafe { &*api };
+    if !api_has_member(api, std::mem::offset_of!(RimeApi, set_log_handler)) {
+        return false;
+    }
+    let Some(f) = api.set_log_handler else {
+        return false;
+    };
+    unsafe { f(handler, user_data) };
+    true
+}
+
+/// 宿主日志汇入函数。librime 回调可能来自任意线程，因此只存普通函数指针
+/// （`fn(&str)`），不持有闭包或堆对象，避免进程退出阶段回调悬垂。
+static RIME_LOG_SINK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "C" fn forward_log_record(
+    _user_data: *mut c_void,
+    level: c_int,
+    file: *const c_char,
+    line: c_int,
+    message: *const c_char,
+) {
+    let raw = RIME_LOG_SINK.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    let sink = unsafe { std::mem::transmute::<usize, fn(&str)>(raw) };
+    let level = match level {
+        RIME_LOG_INFO => "INFO",
+        RIME_LOG_WARNING => "WARNING",
+        RIME_LOG_ERROR => "ERROR",
+        RIME_LOG_FATAL => "FATAL",
+        _ => "LOG",
+    };
+    let file = unsafe { cstr_to_string(file) };
+    let message = unsafe { cstr_to_string(message) };
+    let text = format!("[librime {level}] {file}:{line} {message}");
+    // 日志回调跨越 FFI 边界，绝不能让 panic 逃逸出去（会直接 abort）。
+    let _ = std::panic::catch_unwind(|| sink(&text));
+}
+
+/// 把 librime 1.19.0+ 的日志转发给宿主日志函数（例如 `crate::log` / `core_log`）。
+/// 返回 false 表示当前 rime.dll 不支持（老版本），宿主沿用内置日志后端即可。
+pub fn forward_librime_logs_to(sink: fn(&str)) -> bool {
+    RIME_LOG_SINK.store(sink as usize, std::sync::atomic::Ordering::Release);
+    set_librime_log_handler(Some(forward_log_record), std::ptr::null_mut())
 }
 
 /// 读 installation.yaml 里记录的 `rime_version`（librime 上次部署用的版本）。
@@ -107,7 +177,19 @@ impl RimeEngine {
 
     /// 把选项即时应用到当前会话（若存在），并更新会话默认值。
     pub fn refresh_options(&mut self, options: Vec<(String, bool)>) {
-        self.default_options = options.clone();
+        // 只更新传入的选项，保留其余默认值：调用方通常只关心自己切换的那一项
+        // （如状态栏切换 full_shape / private_mode），不能因此丢掉其它默认选项。
+        for (name, value) in &options {
+            if let Some(existing) = self
+                .default_options
+                .iter_mut()
+                .find(|(n, _)| n == name)
+            {
+                existing.1 = *value;
+            } else {
+                self.default_options.push((name.clone(), *value));
+            }
+        }
         let Some(id) = self.session else {
             return;
         };
@@ -375,6 +457,12 @@ impl RimeEngine {
         if !self.initialized {
             return false;
         }
+        // librime 1.19 起，`RimeSetup` 检测到版本变化会自行启动维护线程；
+        // 此时再调 `RimeDeploy` 会触发 “a work thread is already running.”
+        // 警告并可能与现有部署竞态。已有部署在跑时直接视为成功，由调用方等待完成。
+        if self.is_maintenance_mode() {
+            return true;
+        }
         let api = unsafe { &*self.api };
         match api.deploy {
             Some(f) => {
@@ -391,6 +479,10 @@ impl RimeEngine {
     pub fn deploy_full(&self) -> bool {
         if !self.initialized {
             return false;
+        }
+        // 同 `deploy`：init 后维护线程可能已经启动，不能重复排部署任务。
+        if self.is_maintenance_mode() {
+            return true;
         }
         let api = unsafe { &*self.api };
         match api.start_maintenance {
@@ -424,9 +516,9 @@ impl RimeEngine {
     pub fn deploy_only(shared_data_dir: &str, user_data_dir: &str) -> bool {
         match Self::init(shared_data_dir, user_data_dir, "xunyin-svc-deploy") {
             Ok(mut e) => {
-                // init 发现 rime.dll 换过版本时会自己起一次部署，这时 deploy_full
-                // 只会多排几个任务（后台线程已在跑），不能把 false 当成失败。
-                let started = e.deploy_full() || e.is_maintenance_mode();
+                // init 发现 rime.dll 换过版本时会自己起一次部署；deploy_full
+                // 在维护模式中直接返回 true，这里统一等待其完成。
+                let started = e.deploy_full();
                 let done = e.wait_deploy(180_000);
                 e.finalize();
                 started && done
@@ -1056,7 +1148,40 @@ mod tests {
     fn test_librime_version_available_without_init() {
         let v = librime_version().expect("rime.dll 应能直接给出 RimeGetVersion");
         assert!(v.starts_with("1."), "版本号看起来不对：{v}");
+        assert!(
+            has_log_handler(),
+            "随包的 librime 应提供 1.19.0 起的 RimeSetLogHandler（当前版本 {v}，可能是旧 DLL 未同步）"
+        );
         eprintln!("librime_version = {v}");
+    }
+
+    /// `refresh_options` 只更新传入的选项，不应冲掉其它会话默认值
+    /// （状态栏单个开关刷新时会走这里）。
+    #[test]
+    fn test_refresh_options_merges_defaults() {
+        let mut e = RimeEngine::uninitialized();
+        e.set_default_options(vec![
+            ("full_shape".into(), true),
+            ("ascii_mode".into(), false),
+        ]);
+        e.refresh_options(vec![("private_mode".into(), true)]);
+        assert_eq!(
+            e.default_options,
+            vec![
+                ("full_shape".into(), true),
+                ("ascii_mode".into(), false),
+                ("private_mode".into(), true),
+            ]
+        );
+        e.refresh_options(vec![("full_shape".into(), false)]);
+        assert_eq!(
+            e.default_options,
+            vec![
+                ("full_shape".into(), false),
+                ("ascii_mode".into(), false),
+                ("private_mode".into(), true),
+            ]
+        );
     }
 
     /// 端到端验证：初始化引擎 -> 输入拼音 -> 获取候选 -> 上屏
@@ -1137,6 +1262,12 @@ mod tests {
         let commit = engine.get_commit_text();
         assert_eq!(commit, "你好", "digit selection commit mismatch: {commit}");
         eprintln!("committed: {commit}");
+
+        // librime 1.19.0：private_mode 会话选项可即时开关（开启时跳过用户词典学习）。
+        engine.set_option("private_mode", true);
+        assert!(engine.get_option("private_mode"), "private_mode 应能开启");
+        engine.set_option("private_mode", false);
+        assert!(!engine.get_option("private_mode"), "private_mode 应能关闭");
 
         engine.finalize();
     }

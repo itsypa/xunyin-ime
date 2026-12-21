@@ -300,6 +300,8 @@ impl Core {
         if engine.is_initialized() {
             return;
         }
+        // librime 1.19.0 的日志回调转进设置中心日志（logs/settings.log）。
+        let _ = xunyin_rime::rime_engine::forward_librime_logs_to(core_log);
         let needs_deploy = match RimeEngine::init(&shared, &user, "xunyin-ime") {
             Ok(fresh) => {
                 let needs = fresh.is_maintenance_mode() || list_changed;

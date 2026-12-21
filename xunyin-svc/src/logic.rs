@@ -122,6 +122,9 @@ impl Logic {
                     return None;
                 }
             }
+            // librime 1.19.0 起支持把引擎日志接到宿主日志系统；
+            // 引擎日志统一转写进 svc.log，排障时不必再翻多个 rime.*.log 文件。
+            let _ = xunyin_rime::rime_engine::forward_librime_logs_to(forward_rime_log);
             match RimeEngine::init(
                 &shared.to_string_lossy(),
                 &user.to_string_lossy(),
@@ -1362,7 +1365,14 @@ fn apply_config(eng: &mut RimeEngine) {
         ("ascii_punct".into(), cfg.input.ascii_punct),
         ("ascii_mode".into(), cfg.input.ascii_mode),
         ("simplification".into(), true),
+        // librime 1.19.0 新增：隐私模式下上屏不学习用户词库（仍可读取已有词典）。
+        ("private_mode".into(), cfg.input.private_mode),
     ]);
+}
+
+/// 把 librime 1.19.0 的日志回调转写进服务日志（svc.log）。
+fn forward_rime_log(msg: &str) {
+    crate::log(format!("{msg}"));
 }
 
 

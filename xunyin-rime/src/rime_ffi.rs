@@ -17,8 +17,9 @@ pub type Bool = i32;
 /// `sizeof(RimeContext)` 比 rime_api.h 大 4 字节，症状是"随机 0xC0000005、
 /// 指针低 32 位被清零"（排查了很久的真凶）。
 ///
-/// librime 1.18.0 实测（`runtime_probe` 的 ABI 自检，由它回写的 data_size 反推）：
-///   * `sizeof(RimeApi)`     = 808（与随包头文件一致，我们对齐到 808）
+/// librime 1.19.0 实测（`runtime_probe` 的 ABI 自检，由它回写的 data_size 反推）：
+///   * `sizeof(RimeApi)`     = 816（与随包头文件一致，我们对齐到 816；
+///     1.19.0 在函数表末尾新增了 `set_log_handler`）
 ///   * `sizeof(RimeContext)` = 92（随包头文件算出来是 88，仍多 4 字节）
 ///   * `sizeof(RimeStatus)`  = 56（与头文件一致）
 /// 也就是说**头文件仍然比 DLL 少 4 字节**，尾部余量不能省。
@@ -100,7 +101,7 @@ pub struct RimeContext {
     pub _reserved: [u8; 40],
 }
 
-/// 1.18.0 新增：当前高亮候选的"上屏预览"，按已选片段切成三段。
+/// 1.18.0 新增（1.19.0 沿用）：当前高亮候选的"上屏预览"，按已选片段切成三段。
 /// 与 rime_api.h 中 rime_candidate_preview_t 一致（x64 32 字节 / x86 16 字节），
 /// 三个字符串都由 librime 分配，必须用 `free_candidate_preview` 释放。
 #[repr(C)]
@@ -168,6 +169,23 @@ pub struct RimeStringSlice {
     pub length: usize,
 }
 pub type RimeProtoBuilder = c_void;
+
+/// librime 日志级别（与 rime_api.h 的 RimeLogLevel 一致）。
+pub const RIME_LOG_INFO: c_int = 0;
+pub const RIME_LOG_WARNING: c_int = 1;
+pub const RIME_LOG_ERROR: c_int = 2;
+pub const RIME_LOG_FATAL: c_int = 3;
+
+/// 1.19.0 新增：librime 日志回调。`file` 是源文件名、`line` 是源行号、
+/// `message` 是已格式化好的消息正文；可能在任意线程被调用。
+/// FATAL 级别记录之后 librime 会直接 abort()，回调里不要再做耗时操作。
+pub type RimeLogHandler = unsafe extern "C" fn(
+    *mut c_void,
+    c_int,
+    *const c_char,
+    c_int,
+    *const c_char,
+);
 
 #[repr(C)]
 pub struct RimeSchemaListItem {
@@ -307,6 +325,10 @@ pub struct RimeApi {
     pub get_candidate_preview:
         Option<unsafe extern "C" fn(RimeSessionId, *mut RimeCandidatePreview) -> Bool>,
     pub free_candidate_preview: Option<unsafe extern "C" fn(*mut RimeCandidatePreview) -> Bool>,
+    // 1.19.0 新增（函数表尾部）：把 librime 日志接到宿主自己的日志系统。
+    // 传 None 恢复内置日志后端；可在 RimeSetup 之前调用。
+    // 老版本 DLL 没有这个成员，调用前必须用 api_has_member 检查。
+    pub set_log_handler: Option<unsafe extern "C" fn(Option<RimeLogHandler>, *mut c_void)>,
 }
 
 /// librime 的通知回调：`(context, session_id, message_type, message_value)`。

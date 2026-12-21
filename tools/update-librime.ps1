@@ -12,10 +12,10 @@
     rime.dll 版本不一致，自动完整部署一次（重建索引），无需手工清理缓存。
 
 .PARAMETER Version
-    librime 版本号，例如 1.18.0。
+    librime 版本号，例如 1.19.0。
 
 .EXAMPLE
-    .\tools\update-librime.ps1 -Version 1.18.0
+    .\tools\update-librime.ps1 -Version 1.19.0
 #>
 param(
     [Parameter(Mandatory = $true)]

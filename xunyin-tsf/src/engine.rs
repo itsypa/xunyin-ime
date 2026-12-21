@@ -69,6 +69,8 @@ fn build_engine() -> Option<RimeEngine> {
         crate::tsf_log!("engine init: create user dir failed");
         return None;
     }
+    // librime 1.19.0 的日志回调转发进宿主日志（tsf.log），失败时沿用内置后端。
+    let _ = xunyin_rime::rime_engine::forward_librime_logs_to(forward_rime_log);
     let mut eng = RimeEngine::init(
         &shared.to_string_lossy(),
         &user.to_string_lossy(),
@@ -106,13 +108,21 @@ fn apply_config(eng: &mut RimeEngine) {
         ("ascii_mode".into(), cfg.input.ascii_mode),
         // 本输入法只出简体：繁体输出（简入繁出）已从产品中移除，这里固定为简体。
         ("simplification".into(), true),
+        // librime 1.19.0 新增：隐私模式下上屏不学习用户词库（仍可读取已有词典）。
+        ("private_mode".into(), cfg.input.private_mode),
     ]);
     crate::tsf_log!(
-        "apply_config: schema={default_schema} full_shape={} ascii_punct={} ascii_mode={} simplification=true",
+        "apply_config: schema={default_schema} full_shape={} ascii_punct={} ascii_mode={} simplification=true private_mode={}",
         cfg.input.full_shape,
         cfg.input.ascii_punct,
-        cfg.input.ascii_mode
+        cfg.input.ascii_mode,
+        cfg.input.private_mode
     );
+}
+
+/// 把 librime 1.19.0 的日志回调转写进宿主日志。
+fn forward_rime_log(msg: &str) {
+    crate::log::log(msg);
 }
 
 /// 请求一次热重载：写标记文件，通知**所有**宿主进程（不止当前这个）重载。
