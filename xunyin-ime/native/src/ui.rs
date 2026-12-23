@@ -442,13 +442,8 @@ enum Id {
     SwitchPhrase,
     SwitchPredict,
     SwitchCorrection,
-    SwitchHotwords,
-    SwitchCloud,
-    SwitchCloudHotwords,
     SwitchSync,
     Fuzzy(usize),
-    CloudUrl,
-    CloudPull,
     SyncDir,
     SyncDevice,
     SyncPass,
@@ -476,7 +471,6 @@ enum Focus {
     PhraseCode,
     PhraseText,
     PhraseWeight,
-    CloudUrl,
     SyncDir,
     SyncDevice,
     SyncPass,
@@ -486,7 +480,7 @@ enum Focus {
 
 /// 一页设置：图标、标题、一句说明、所属分组。
 ///
-/// 侧栏按"输入 / 按键 / 词库 / 外观 / 效率与统计 / 云与隐私 / 系统"七组组织，每组只放同一主题的页；
+/// 侧栏按"输入 / 按键 / 词库 / 外观 / 效率与统计 / 隐私与同步 / 系统"七组组织，每组只放同一主题的页；
 /// 每页再只放同一类设置，长页面拆开，避免一页塞进十来张卡片。
 /// 侧栏在窗口较矮时可滚动，保证全部页面在小窗口里也能到达。
 ///
@@ -505,12 +499,11 @@ struct PageDef {
 /// E8C4 状态条、E8F1 书架、E8A5 文档、E946 圆圈 i、E713 齿轮、E896 下载、
 /// E9D9 统计图、E74E 保存、E7C3 页面、E8B7 文档、E70F 画笔。
 /// 每个页面只承载一个功能模块：多张卡片意味着应该继续拆分。
-const PAGES: [PageDef; 35] = [
+const PAGES: [PageDef; 33] = [
     // 输入
     PageDef { icon: "\u{E765}", title: "输入方案", subtitle: "默认输入方案与每页候选数", group: "输入" },
     PageDef { icon: "\u{E8D4}", title: "输入模式", subtitle: "全半角、中英标点、默认中英与按应用记忆", group: "输入" },
     PageDef { icon: "\u{E8B7}", title: "候选来源", subtitle: "Emoji、英文单词与自定义短语候选", group: "输入" },
-    PageDef { icon: "\u{E8F1}", title: "热词与场景", subtitle: "本地热词、场景热词与当前场景", group: "输入" },
     PageDef { icon: "\u{E9D9}", title: "学习与联想", subtitle: "用户词典自学习、词语联想与长句预测", group: "输入" },
     PageDef { icon: "\u{E765}", title: "快捷输入", subtitle: "rq / sj / v 算式等快捷输入", group: "输入" },
     PageDef { icon: "\u{E8D2}", title: "模糊音", subtitle: "相近读音一并匹配；开启后重建索引生效", group: "输入" },
@@ -539,22 +532,21 @@ const PAGES: [PageDef; 35] = [
     // 效率与统计
     PageDef { icon: "\u{E765}", title: "快捷键", subtitle: "按键速查与状态栏操作入口", group: "效率与统计" },
     PageDef { icon: "\u{E9D9}", title: "输入统计", subtitle: "上屏字数、输入速度与使用天数", group: "效率与统计" },
-    // 云与隐私
-    PageDef { icon: "\u{E72E}", title: "云端热词", subtitle: "云端能力开关与手动拉取云端热词（默认关闭）", group: "云与隐私" },
-    PageDef { icon: "\u{E72E}", title: "加密同步", subtitle: "端到端加密同步目录、设备名称与口令", group: "云与隐私" },
-    PageDef { icon: "\u{E72E}", title: "隐私模式", subtitle: "不记录学习与词频", group: "云与隐私" },
+    // 隐私与同步
+    PageDef { icon: "\u{E72E}", title: "加密同步", subtitle: "端到端加密同步目录、设备名称与口令", group: "隐私与同步" },
+    PageDef { icon: "\u{E72E}", title: "隐私模式", subtitle: "不记录学习与词频", group: "隐私与同步" },
     // 系统
     PageDef { icon: "\u{E713}", title: "维护操作", subtitle: "打开目录、清空日志、恢复默认、重载与重新部署", group: "系统" },
     PageDef { icon: "\u{E74E}", title: "备份与诊断", subtitle: "导出诊断包、导入导出全部设置与恢复内置皮肤", group: "系统" },
     PageDef { icon: "\u{E896}", title: "应用更新", subtitle: "检查新版本、打开下载页与下载安装", group: "系统" },
     PageDef { icon: "\u{E946}", title: "关于与许可", subtitle: "版本信息、输入引擎版本与开源许可", group: "系统" },
 ];
-const PAGES_EMOJI: [&str; 35] = [
-    "⌨", "⌨", "📋", "📚", "🧠", "⚡", "🔤", "✏", "⌨", "✎",
+const PAGES_EMOJI: [&str; 33] = [
+    "⌨", "⌨", "📋", "🧠", "⚡", "🔤", "✏", "⌨", "✎",
     "📚", "⬆", "💾", "📥", "🧩", "📝",
     "🎨", "🎨", "🎨", "▣", "▣", "▣", "▣", "▤", "🧩", "📦",
     "⌨", "📊",
-    "☁", "🔐", "🔒",
+    "🔐", "🔒",
     "🛠", "📦", "⬇", "ℹ",
 ];
 
@@ -562,38 +554,36 @@ const PAGES_EMOJI: [&str; 35] = [
 const PAGE_INPUT: usize = 0;
 const PAGE_INPUT_MODE: usize = 1;
 const PAGE_CANDIDATE_SOURCE: usize = 2;
-const PAGE_HOTWORDS: usize = 3;
-const PAGE_LEARNING: usize = 4;
-const PAGE_QUICK_INPUT: usize = 5;
-const PAGE_FUZZY: usize = 6;
-const PAGE_CORRECTION: usize = 7;
-const PAGE_KEYS: usize = 8;
-const PAGE_PUNCT: usize = 9;
-const PAGE_DICT_STATS: usize = 10;
-const PAGE_DICT_UPDATE: usize = 11;
-const PAGE_USER_DICT: usize = 12;
-const PAGE_DICT_IMPORT: usize = 13;
-const PAGE_CELL_DICTS: usize = 14;
-const PAGE_PHRASES: usize = 15;
-const PAGE_THEME_PREVIEW: usize = 16;
-const PAGE_THEME_PRESET: usize = 17;
-const PAGE_CUSTOM_COLORS: usize = 18;
-const PAGE_CANDIDATE_LAYOUT: usize = 19;
-const PAGE_CANDIDATE_LOOK: usize = 20;
-const PAGE_CANDIDATE_CONTENT: usize = 21;
-const PAGE_CANDIDATE_SPACING: usize = 22;
-const PAGE_STATUS: usize = 23;
-const PAGE_SKIN: usize = 24;
-const PAGE_SKIN_PACK: usize = 25;
-const PAGE_SHORTCUTS: usize = 26;
-const PAGE_STATS: usize = 27;
-const PAGE_CLOUD: usize = 28;
-const PAGE_SYNC: usize = 29;
-const PAGE_PRIVACY: usize = 30;
-const PAGE_MAINTENANCE: usize = 31;
-const PAGE_BACKUP: usize = 32;
-const PAGE_UPDATE: usize = 33;
-const PAGE_ABOUT: usize = 34;
+const PAGE_LEARNING: usize = 3;
+const PAGE_QUICK_INPUT: usize = 4;
+const PAGE_FUZZY: usize = 5;
+const PAGE_CORRECTION: usize = 6;
+const PAGE_KEYS: usize = 7;
+const PAGE_PUNCT: usize = 8;
+const PAGE_DICT_STATS: usize = 9;
+const PAGE_DICT_UPDATE: usize = 10;
+const PAGE_USER_DICT: usize = 11;
+const PAGE_DICT_IMPORT: usize = 12;
+const PAGE_CELL_DICTS: usize = 13;
+const PAGE_PHRASES: usize = 14;
+const PAGE_THEME_PREVIEW: usize = 15;
+const PAGE_THEME_PRESET: usize = 16;
+const PAGE_CUSTOM_COLORS: usize = 17;
+const PAGE_CANDIDATE_LAYOUT: usize = 18;
+const PAGE_CANDIDATE_LOOK: usize = 19;
+const PAGE_CANDIDATE_CONTENT: usize = 20;
+const PAGE_CANDIDATE_SPACING: usize = 21;
+const PAGE_STATUS: usize = 22;
+const PAGE_SKIN: usize = 23;
+const PAGE_SKIN_PACK: usize = 24;
+const PAGE_SHORTCUTS: usize = 25;
+const PAGE_STATS: usize = 26;
+const PAGE_SYNC: usize = 27;
+const PAGE_PRIVACY: usize = 28;
+const PAGE_MAINTENANCE: usize = 29;
+const PAGE_BACKUP: usize = 30;
+const PAGE_UPDATE: usize = 31;
+const PAGE_ABOUT: usize = 32;
 
 struct App {
     hwnd: HWND,
@@ -646,8 +636,6 @@ struct App {
     phrase_code: String,
     phrase_text: String,
     phrase_weight: String,
-    /// 云端热词地址（编辑中；点“拉取热词”时写回配置）
-    cloud_url: String,
     /// 同步目录（编辑中；空则用默认用户数据目录下的 sync）
     sync_dir: String,
     /// 同步设备名（编辑中；空则使用本机名）
@@ -959,7 +947,6 @@ impl App {
         let dict_state = core.dict_update_state();
         let dark = system_prefers_dark();
         let theme = theme_from(&cfg, dark);
-        let cloud_url = cfg.cloud.hotwords_url.clone();
         let sync_dir = cfg.sync.dir.clone();
         let sync_device = cfg.sync.device_name.clone();
         let mut app = Box::new(App {
@@ -989,7 +976,6 @@ impl App {
             phrase_code: String::new(),
             phrase_text: String::new(),
             phrase_weight: String::new(),
-            cloud_url,
             sync_dir,
             sync_device,
             sync_pass: String::new(),
@@ -1600,7 +1586,6 @@ impl App {
                 | (Id::PhraseCode, Focus::PhraseCode)
                 | (Id::PhraseText, Focus::PhraseText)
                 | (Id::PhraseWeight, Focus::PhraseWeight)
-                | (Id::CloudUrl, Focus::CloudUrl)
                 | (Id::SyncDir, Focus::SyncDir)
                 | (Id::SyncDevice, Focus::SyncDevice)
                 | (Id::SyncPass, Focus::SyncPass)
@@ -1927,10 +1912,10 @@ unsafe fn font_face_name(font: &HFONT) -> String {
             }
         }
         let skins = (count > 0).then_some((count, newest));
-        // 自定义短语 / 热词 / 联想词文件：加密同步或外部编辑后（即使 config.json
+        // 自定义短语 / 联想词文件：加密同步或外部编辑后（即使 config.json
         // 没变）也要让已打开的设置页面立即看到新数据。这里只取大小+mtime 的轻量指纹。
         let mut data_stamp: u64 = 0xcbf29ce484222325;
-        for name in ["custom_phrase.txt", "hotwords.txt", "assoc.txt"] {
+        for name in ["custom_phrase.txt", "assoc.txt"] {
             if let Ok(md) = std::fs::metadata(self.core.user_data_dir.join(name)) {
                 let mut mix = md.len();
                 if let Ok(mt) = md.modified() {
@@ -1949,7 +1934,6 @@ unsafe fn font_face_name(font: &HFONT) -> String {
     fn adopt_config(&mut self, fresh: XunyinConfig) {
         self.cfg = fresh.clone();
         self.saved = fresh;
-        self.cloud_url = self.cfg.cloud.hotwords_url.clone();
         self.sync_dir = self.cfg.sync.dir.clone();
         self.sync_device = self.cfg.sync.device_name.clone();
         self.theme = theme_from(&self.cfg, self.theme.dark);
@@ -2417,10 +2401,10 @@ impl App {
         }
     }
 
-    /// 后台任务：词库更新、云端热词、加密同步、检查/安装更新都放后台线程做，
+    /// 后台任务：词库更新、加密同步、检查/安装更新都放后台线程做，
     /// 网络请求、PBKDF2 和几十 MB 的下载都不能让界面卡住。
     /// kind: 1=下载词库到暂存 2=部署词库 3=回滚词库 4=更新上游词库
-    ///       5=拉取云端热词 6=上传加密同步 7=拉取加密同步 8=检查更新 9=下载并启动安装包
+    ///       6=上传加密同步 7=拉取加密同步 8=检查更新 9=下载并启动安装包
     ///       10=备份用户词库 11=恢复用户词库（源目录在 task_arg）
     ///       12=导出配置 13=导入配置（源文件在 task_arg） 14=导出诊断包
     ///       15=导出皮肤包 16=导入皮肤包（源文件在 task_arg） 17=恢复默认设置
@@ -2445,7 +2429,6 @@ impl App {
         self.task_kind = kind;
         std::thread::spawn(move || {
             let r = match kind {
-                5 => xunyin_rime::cloud::pull_hotwords(),
                 6 => xunyin_rime::sync::push(&pass),
                 7 => xunyin_rime::sync::pull(&pass),
                 8 => core.check_update(),
@@ -2494,7 +2477,6 @@ impl App {
         }
         self.toast(match kind {
             4 => "正在检查并更新词库（需要时会下载约 40MB）…",
-            5 => "正在拉取云端热词…",
             6 => "正在上传加密同步…",
             7 => "正在拉取加密同步…",
             8 => "正在检查更新…",
@@ -2532,7 +2514,6 @@ impl App {
             self.task_kind = 0;
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_TASK) };
             let err_prefix = match kind {
-                5 => "拉取热词失败：",
                 6 => "上传同步失败：",
                 7 => "拉取同步失败：",
                 8 => "检查更新失败：",
@@ -2646,7 +2627,6 @@ impl App {
                 | Id::PhraseCode
                 | Id::PhraseText
                 | Id::PhraseWeight
-                | Id::CloudUrl
                 | Id::SyncDir
                 | Id::SyncDevice
                 | Id::SyncPass
@@ -2827,18 +2807,6 @@ impl App {
                 self.cfg.input.enable_correction = !self.cfg.input.enable_correction;
                 self.mark_dirty();
             }
-            Id::SwitchHotwords => {
-                self.cfg.input.enable_hotwords = !self.cfg.input.enable_hotwords;
-                self.mark_dirty();
-            }
-            Id::SwitchCloud => {
-                self.cfg.cloud.enabled = !self.cfg.cloud.enabled;
-                self.mark_dirty();
-            }
-            Id::SwitchCloudHotwords => {
-                self.cfg.cloud.pull_hotwords = !self.cfg.cloud.pull_hotwords;
-                self.mark_dirty();
-            }
             Id::SwitchSync => {
                 self.cfg.sync.enabled = !self.cfg.sync.enabled;
                 self.mark_dirty();
@@ -2860,15 +2828,9 @@ impl App {
             Id::PhraseCode => self.focus_text(Focus::PhraseCode),
             Id::PhraseText => self.focus_text(Focus::PhraseText),
             Id::PhraseWeight => self.focus_text(Focus::PhraseWeight),
-            Id::CloudUrl => self.focus_text(Focus::CloudUrl),
             Id::SyncDir => self.focus_text(Focus::SyncDir),
             Id::SyncDevice => self.focus_text(Focus::SyncDevice),
             Id::SyncPass => self.focus_text(Focus::SyncPass),
-            Id::CloudPull => {
-                self.cfg.cloud.hotwords_url = self.cloud_url.trim().to_string();
-                self.save_now();
-                self.spawn_dict_task(5);
-            }
             Id::SyncPush => {
                 self.cfg.sync.dir = self.sync_dir.trim().to_string();
                 self.cfg.sync.device_name = self.sync_device.trim().to_string();
@@ -2979,7 +2941,6 @@ impl App {
                         Ok(cfg) => {
                             self.cfg = cfg;
                             self.saved = self.cfg.clone();
-                            self.cloud_url = self.cfg.cloud.hotwords_url.clone();
                             self.sync_dir = self.cfg.sync.dir.clone();
                             self.sync_device = self.cfg.sync.device_name.clone();
                             self.theme = theme_from(&self.cfg, self.theme.dark);
@@ -3702,11 +3663,6 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                             app.caret_on = true;
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
-                        (0x08, Focus::CloudUrl) => {
-                            app.cloud_url.pop();
-                            app.caret_on = true;
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
                         (0x08, Focus::SyncDir) => {
                             app.sync_dir.pop();
                             app.caret_on = true;
@@ -3743,7 +3699,6 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                                 Focus::PhraseCode => app.phrase_code.push(ch),
                                 Focus::PhraseText => app.phrase_text.push(ch),
                                 Focus::PhraseWeight => app.phrase_weight.push(ch),
-                                Focus::CloudUrl => app.cloud_url.push(ch),
                                 Focus::SyncDir => app.sync_dir.push(ch),
                                 Focus::SyncDevice => app.sync_device.push(ch),
                                 Focus::SyncPass => app.sync_pass.push(ch),
@@ -4289,7 +4244,6 @@ fn paint(app: &mut App) {
             i if i == PAGE_INPUT => draw_input(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_INPUT_MODE => draw_input_mode(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_CANDIDATE_SOURCE => draw_candidate_source(app, mem, cx, cy0 - app.scroll, cw),
-            i if i == PAGE_HOTWORDS => draw_hotwords(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_LEARNING => draw_learning(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_QUICK_INPUT => draw_quick_input(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_KEYS => draw_keys(app, mem, cx, cy0 - app.scroll, cw),
@@ -4318,7 +4272,6 @@ fn paint(app: &mut App) {
             i if i == PAGE_BACKUP => draw_backup(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_UPDATE => draw_update(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_ABOUT => draw_about(app, mem, cx, cy0 - app.scroll, cw),
-            i if i == PAGE_CLOUD => draw_cloud(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_SYNC => draw_sync(app, mem, cx, cy0 - app.scroll, cw),
             i if i == PAGE_PRIVACY => draw_privacy_mode(app, mem, cx, cy0 - app.scroll, cw),
             _ => draw_input(app, mem, cx, cy0 - app.scroll, cw),
@@ -4595,38 +4548,6 @@ fn draw_candidate_source(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i3
     {
         app.row_toggle(dc, lx, cy + app.s(ROW_H) * i as i32, inner, label, desc, id, on);
     }
-    col.bottom() + app.s(16)
-}
-
-/// 热词与场景：本地/场景热词开关与当前场景。
-fn draw_hotwords(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
-    let y0 = page_header(app, dc, x0, y0, w);
-    let mut col = app.column(x0, y0, w);
-    let hot_h = app.card_h(2);
-    let (x, cy0, col_w) = col.next(hot_h);
-    let cy = app.card(dc, x, cy0, col_w, hot_h, "热词与场景", "本地热词表按前缀匹配，场景词按当前场景启用");
-    let inner = col_w - app.s(36);
-    let lx = x + app.s(18);
-    app.row_toggle(
-        dc,
-        lx,
-        cy,
-        inner,
-        "场景热词",
-        "匹配本地热词与内置场景词",
-        Id::SwitchHotwords,
-        app.cfg.input.enable_hotwords,
-    );
-    app.row_combo(
-        dc,
-        lx,
-        cy + app.s(ROW_H),
-        inner,
-        "当前场景",
-        "办公 / 开发 / 聊天 / 游戏",
-        Id::SceneCombo,
-        &scene_text(app),
-    );
     col.bottom() + app.s(16)
 }
 
@@ -5641,51 +5562,6 @@ fn draw_about(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     col.bottom() + app.s(16)
 }
 
-/// 云端热词：云端能力开关与手动拉取云端热词；默认关闭。
-fn draw_cloud(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
-    let t = app.theme.clone();
-    let y0 = page_header(app, dc, x0, y0, w);
-    let mut col = app.column(x0, y0, w);
-
-    let cloud_h = app.card_h_inner(app.s(96 + 40 + 8 + 20));
-    let (x, cy0, col_w) = col.next(cloud_h);
-    let cy = app.card(dc, x, cy0, col_w, cloud_h, "云端热词", "仅 HTTPS · 手动触发 · 不上传本地数据");
-    let inner = col_w - app.s(36);
-    let lx = x + app.s(18);
-    app.row_toggle(
-        dc,
-        lx,
-        cy,
-        inner,
-        "启用云端能力",
-        "总开关，默认关闭；关闭时云端按钮不可用",
-        Id::SwitchCloud,
-        app.cfg.cloud.enabled,
-    );
-    app.row_toggle(
-        dc,
-        lx,
-        cy + app.s(ROW_H),
-        inner,
-        "拉取云端热词",
-        "云端下发的词条合并进本地热词表",
-        Id::SwitchCloudHotwords,
-        app.cfg.cloud.pull_hotwords,
-    );
-    let fy = cy + app.s(ROW_H * 2 + 4);
-    let btn_w = app.s(112);
-    let fr = RECT { left: lx, top: fy, right: lx + inner - btn_w - app.s(8), bottom: fy + app.s(32) };
-    let br = RECT { left: lx + inner - btn_w, top: fy, right: lx + inner, bottom: fy + app.s(34) };
-    let url_view = app.cloud_url.clone();
-    app.text_field(dc, Id::CloudUrl, fr, &url_view, "https://…/hotwords.txt 或 .json");
-    app.button(dc, Id::CloudPull, br, "拉取热词", true);
-    unsafe {
-        let hr = RECT { left: lx, top: fy + app.s(36), right: lx + inner, bottom: fy + app.s(56) };
-        text(dc, hr, "支持 TAB 文本与 JSON 数组；只允许 HTTPS，不跟随降级到 HTTP 的重定向", app.font_small, t.text3, DT_LEFT, true);
-    }
-    col.bottom() + app.s(16)
-}
-
 /// 加密同步：端到端加密同步目录、设备名称与口令。
 fn draw_sync(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let t = app.theme.clone();
@@ -5693,7 +5569,7 @@ fn draw_sync(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let mut col = app.column(x0, y0, w);
     let sync_h = app.card_h_inner(app.s(ROW_H + 8 + 32 + 8 + 32 + 8 + 32 + 8 + 34 + 8 + 20));
     let (x, cy0, col_w) = col.next(sync_h);
-    let cy = app.card(dc, x, cy0, col_w, sync_h, "加密同步", "同步配置、自定义短语、热词表与联想词");
+    let cy = app.card(dc, x, cy0, col_w, sync_h, "加密同步", "同步配置、自定义短语与联想词");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
     app.row_toggle(

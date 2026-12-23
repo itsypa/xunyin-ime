@@ -10,7 +10,7 @@
 use xunyin_rime::keycode::{char_keycode, is_dunhao_key, vk_to_punct};
 use xunyin_rime::preedit::{build as build_preedit, format as format_preedit, move_caret};
 use xunyin_rime::RimeEngine;
-use xunyin_rime::{assist, assoc, blocklist, hotwords, phrases, quick_input};
+use xunyin_rime::{assist, assoc, blocklist, phrases, quick_input};
 use std::collections::HashMap;
 
 /// 一次按键的处理结果。类型定义在共享 crate 里（xunyin-rime::svc_proto::Reply），
@@ -51,6 +51,8 @@ pub struct Logic {
     assoc_followers: Vec<String>,
     /// 长句预测候选（由最近两次上屏组成的上下文预测）
     predict_followers: Vec<String>,
+    /// 本次候选列表中追加在 Rime 候选之后的联想/预测候选（正在打字时显示）
+    assoc_tail: Vec<String>,
     /// 再上一次上屏（用于长句上下文预测；超时则清空）
     second_last_commit: Option<String>,
     /// 客户端 DLL 是否支持「部分选词继续组合」（hello 里的 partial_select）。
@@ -74,6 +76,7 @@ impl Logic {
             last_commit: None,
             assoc_followers: Vec::new(),
             predict_followers: Vec::new(),
+            assoc_tail: Vec::new(),
             second_last_commit: None,
             client_partial: HashMap::new(),
         }
@@ -293,7 +296,7 @@ impl Logic {
             // 移动后重新取一次上下文：组合串与候选都照旧，只有光标变了
             let commit = String::new();
             let snapshot = self.engine().and_then(|e| e.get_context());
-            self.after_key(commit, snapshot, &cfg, &mut out, true);
+            self.after_key(commit, snapshot, &cfg, &mut out);
             out.consume = true;
             out.caret = moved;
             return out;
@@ -310,6 +313,7 @@ impl Logic {
                 // 陈旧叠加候选（快捷输入/联想/短语）必须先清掉，
                 // 否则下一次空格或数字仍会提交上一屏的隐藏候选。
                 self.cancel_overlay();
+                self.reset_assoc_context();
                 out.consume = true;
                 out.commit = "、".into();
                 return out;
@@ -367,6 +371,9 @@ impl Logic {
         out.consume = consumed;
         if !consumed {
             self.cancel_overlay();
+            if is_punctuation_vk(vk) {
+                self.reset_assoc_context();
+            }
             return out;
         }
         // ── 取出结果 ──────────────────────────────────────────────
@@ -380,7 +387,7 @@ impl Logic {
                 .clone();
             (commit, e.get_context())
         };
-        self.after_key(commit, snapshot, &cfg, &mut out, !is_candidate_select_key(vk));
+        self.after_key(commit, snapshot, &cfg, &mut out);
         self.remember_current_mode(&cfg);
         out
     }
@@ -409,6 +416,23 @@ impl Logic {
             return out;
         }
         let disp = display_index - self.overlay.len();
+        if disp >= self.cand_map.len() {
+            let tail_idx = disp - self.cand_map.len();
+            if let Some(text) = self.assoc_tail.get(tail_idx).cloned() {
+                if let Some(e) = self.engine() {
+                    e.clear_composition();
+                }
+                self.cancel_overlay();
+                self.assoc_tail.clear();
+                self.learn_and_set_assoc(&text, &cfg);
+                out.commit = text;
+                out.candidates = self.overlay.clone();
+                out.comments = self.overlay_comments.clone();
+                out.overlay_len = self.overlay.len();
+                out.selected = 0;
+                return out;
+            }
+        }
         let rime_idx = self.cand_map.get(disp).copied().unwrap_or(disp);
         let mut commit = String::new();
         // 部分选词：候选只覆盖输入的一部分（`cunzai` 里选「寸」）。
@@ -450,7 +474,7 @@ impl Logic {
         } else if partial && partial_ok {
             self.cancel_overlay();
             let snapshot = self.engine().and_then(|e| e.get_context());
-            self.after_key(String::new(), snapshot, &cfg, &mut out, false);
+            self.after_key(String::new(), snapshot, &cfg, &mut out);
             out.consume = true;
         } else if partial {
             // 老 DLL：选哪条就只上屏哪条，剩下的拼音丢掉（它只能这么用）。
@@ -497,6 +521,12 @@ impl Logic {
     /// 上屏后学习：记录「上一词 → 本词」与「前两词上下文 → 本词」，并计算联想/长句预测。
     fn record_commit(&mut self, commit: &str, cfg: &xunyin_rime::XunyinConfig) {
         if commit.is_empty() {
+            return;
+        }
+        // 标点/符号上屏后不联想：清掉上一次词留下的联想上下文，也不把带标点的
+        // 文本当成下一词的联想前词（避免「你好，」之后又冒出联想候选）。
+        if !is_pure_word(commit) {
+            self.reset_assoc_context();
             return;
         }
         // 隐私模式只影响「是否写入」：已有联想表仍可用于只读提示，
@@ -552,7 +582,16 @@ impl Logic {
         self.last_commit = Some((commit.to_string(), std::time::Instant::now()));
     }
 
-    /// 上屏后：学习并把联想/预测候选摆进叠加区（DLL 直接显示）。
+    /// 清空联想上下文（标点输入或不消费的标点按键之后调用）。
+    fn reset_assoc_context(&mut self) {
+        self.assoc_followers.clear();
+        self.predict_followers.clear();
+        self.last_commit = None;
+        self.second_last_commit = None;
+    }
+
+    /// 上屏后：只学习并保存联想上下文，不把联想候选直接摆出来。
+    /// 联想候选只在用户继续打字（组合串非空）时显示。
     fn learn_and_set_assoc(&mut self, commit: &str, cfg: &xunyin_rime::XunyinConfig) {
         if commit.is_empty() {
             return;
@@ -560,18 +599,9 @@ impl Logic {
         self.record_commit(commit, cfg);
         self.overlay.clear();
         self.overlay_comments.clear();
-        for w in self.assoc_followers.clone() {
-            self.overlay.push(w);
-            self.overlay_comments.push("联想".into());
-        }
-        for w in self.predict_followers.clone() {
-            self.overlay.push(w);
-            self.overlay_comments.push("长句预测".into());
-        }
-        if self.overlay.is_empty() {
-            self.cancel_overlay();
-        }
+        self.cancel_overlay();
         self.cand_map.clear();
+        self.assoc_tail.clear();
     }
 
     /// 预热：把引擎初始化（首次还要编译词库索引）提前到"宿主刚连上"的时候做完。
@@ -866,7 +896,7 @@ impl Logic {
         // 刷新候选
         let cfg = xunyin_rime::config::load_config();
         let snap = self.engine().and_then(|e| e.get_context());
-        self.after_key(String::new(), snap, &cfg, out, true);
+        self.after_key(String::new(), snap, &cfg, out);
     }
 
     /// 上屏之后：联想学习 + 准备联想候选，并汇总组合串/候选返回给 DLL。
@@ -876,16 +906,10 @@ impl Logic {
         snapshot: Option<xunyin_rime::RimeContextSnapshot>,
         cfg: &xunyin_rime::XunyinConfig,
         out: &mut Reply,
-        show_assoc: bool,
     ) {
         // 联想：学习「上一词 → 本词」，并取出本词之后的联想候选
         if !commit.is_empty() {
             self.record_commit(&commit, cfg);
-        }
-        // 空格选词后不再弹联想：用户按空格就是要立刻上屏，不该再被候选窗挡一下
-        if !show_assoc {
-            self.assoc_followers.clear();
-            self.predict_followers.clear();
         }
         // 组合串（按设置插音节分隔符）
         let sep = cfg.input.separator();
@@ -921,27 +945,6 @@ impl Logic {
                 }
             }
         }
-        // 热词 / 场景词库：与编码前缀匹配，放在短语和快捷输入之后、Rime 候选之前
-        if overlay.is_empty() && cfg.input.enable_hotwords {
-            if let Some(snap) = snapshot.as_ref() {
-                let code: String = snap
-                    .preedit
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect();
-                for (text, comment) in hotwords::matching(
-                    &code,
-                    &cfg.input.scene,
-                    true,
-                    4,
-                ) {
-                    if text != code && !overlay.contains(&text) {
-                        overlay.push(text);
-                        overlay_comments.push(comment);
-                    }
-                }
-            }
-        }
         // 长句纠错：仅当原输入仍在组合中时，用独立临时会话查询受控纠错变体
         if cfg.input.enable_correction && overlay.is_empty() {
             if let Some(snap) = snapshot.as_ref() {
@@ -966,18 +969,6 @@ impl Logic {
                         }
                     }
                 }
-            }
-        }
-        if overlay.is_empty() && cfg.input.enable_assoc && preedit.is_empty() {
-            for w in self.assoc_followers.clone() {
-                overlay_comments.push("联想".into());
-                overlay.push(w);
-            }
-        }
-        if overlay.is_empty() && cfg.input.enable_sentence_predict && preedit.is_empty() {
-            for w in self.predict_followers.clone() {
-                overlay_comments.push("长句预测".into());
-                overlay.push(w);
             }
         }
         // 字体里没有字形的候选（例如 𠲍 U+20C8D）GDI 会画成**空白**，用户看到的
@@ -1015,12 +1006,52 @@ impl Logic {
             f_c.push(t);
             f_m.push(m);
         }
+        // 联想/长句预测只在「正在打字」时出现：组合串非空且本次没有上屏。
+        // 必须追加在 Rime 候选之后——放在前面会被当成第 1/2 个候选，按空格或数字
+        // 选词时会先选中联想的词，而不是用户正在打的那个词。
+        let mut tail: Vec<String> = Vec::new();
+        let mut tail_comments: Vec<String> = Vec::new();
+        if overlay.is_empty() && commit.is_empty() && !preedit.is_empty() {
+            if cfg.input.enable_assoc {
+                for w in self.assoc_followers.clone() {
+                    if !overlay.contains(&w)
+                        && !f_c.contains(&w)
+                        && !tail.contains(&w)
+                    {
+                        tail.push(w);
+                        tail_comments.push("联想".into());
+                    }
+                }
+            }
+            if cfg.input.enable_sentence_predict {
+                for w in self.predict_followers.clone() {
+                    if !overlay.contains(&w)
+                        && !f_c.contains(&w)
+                        && !tail.contains(&w)
+                    {
+                        tail.push(w);
+                        tail_comments.push("长句预测".into());
+                    }
+                }
+            }
+        }
+        retain_readable(&mut tail, &mut tail_comments, &font_family);
+        self.assoc_tail = tail.clone();
         out.preedit = preedit;
         out.caret = caret;
         out.commit = commit;
         out.overlay_len = overlay.len();
-        out.comments = overlay_comments.into_iter().chain(f_m).collect();
-        out.candidates = overlay.iter().cloned().chain(f_c).collect();
+        out.comments = overlay_comments
+            .into_iter()
+            .chain(f_m)
+            .chain(tail_comments)
+            .collect();
+        out.candidates = overlay
+            .iter()
+            .cloned()
+            .chain(f_c)
+            .chain(tail)
+            .collect();
         // 高亮位置也要换算：`selected` 是 Rime 页内下标，而显示列表被黑名单/
         // 叠加候选改过顺序与长度。直接照搬会把高亮画到另一个词上——看起来就是
         // “候选框选中的词和上屏的词不一致”。
@@ -1332,9 +1363,8 @@ impl Logic {
             out.consume = true;
             return Some(true);
         }
-        // 选词键上屏后清掉 select() 刚摆好的联想，避免下一次空格/数字误选它。
+        // 选词键上屏后清掉可能残留的叠加候选；联想上下文保留到下一次打字。
         if is_candidate_select_key(vk) {
-            self.assoc_followers.clear();
             self.overlay.clear();
             self.overlay_comments.clear();
         }
@@ -1349,6 +1379,26 @@ impl Logic {
 /// 选词上屏键：空格、主键盘/小键盘数字、回车、Tab。
 fn is_candidate_select_key(vk: u32) -> bool {
     matches!(vk, 0x20 | 0x09 | 0x0D | 0x31..=0x39 | 0x61..=0x69)
+}
+
+/// 纯词（所有非空白字符都是字母/数字/汉字）：标点、符号、emoji 不算词。
+fn is_pure_word(s: &str) -> bool {
+    let mut any = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if !c.is_alphanumeric() {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// 主键盘与小键盘上的标点/符号键。
+fn is_punctuation_vk(vk: u32) -> bool {
+    matches!(vk, 0xBA..=0xC0 | 0xDB..=0xDF | 0x6A..=0x6F)
 }
 
 /// v 模式可接受的字符（数字与四则运算符，含小键盘）。

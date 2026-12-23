@@ -987,11 +987,14 @@ impl CandidateWindow {
                     if let Ok(mut st) = shared.lock() {
                         st.overlay = r.candidates[..n_overlay].to_vec();
                         let expect = r.candidates.len().saturating_sub(n_overlay);
-                        st.cand_map = if r.cand_map.len() == expect {
-                            r.cand_map.clone()
+                        if !r.cand_map.is_empty() && r.cand_map.len() <= expect {
+                            st.cand_map = r.cand_map.clone();
+                            let tail_start = n_overlay + r.cand_map.len();
+                            st.assoc_tail = r.candidates[tail_start..].to_vec();
                         } else {
-                            (n_overlay..r.candidates.len()).collect()
-                        };
+                            st.cand_map = (n_overlay..r.candidates.len()).collect();
+                            st.assoc_tail.clear();
+                        }
                         st.v_mode = None;
                     }
                     schedule_compose(&shared, r.preedit.clone(), r.caret);
@@ -1011,6 +1014,7 @@ impl CandidateWindow {
                     st.overlay.clear();
                     st.v_mode = None;
                     st.cand_map.clear();
+                    st.assoc_tail.clear();
                 }
                 schedule_commit(&shared, r.commit);
                 return;
@@ -1033,6 +1037,32 @@ impl CandidateWindow {
             if let Some(arc) = engine::ensure_engine() {
                 if let Ok(mut e) = arc.lock() {
                     e.clear_composition(); // 丢掉 rq / v123 之类的组合
+                }
+            }
+            schedule_commit(&shared, text);
+            return;
+        }
+        // 追加在 Rime 候选之后的联想/长句预测候选：点它就上屏，不走 Rime
+        let tail_hit = {
+            let st = shared.lock().ok();
+            st.and_then(|st| {
+                let base = st.overlay.len() + st.cand_map.len();
+                index
+                    .checked_sub(base)
+                    .and_then(|k| st.assoc_tail.get(k).cloned())
+            })
+        };
+        if let Some(text) = tail_hit {
+            crate::tsf_log!("candidate click: 追加候选 {} 字", text.chars().count());
+            if let Ok(mut st) = shared.lock() {
+                st.overlay.clear();
+                st.v_mode = None;
+                st.cand_map.clear();
+                st.assoc_tail.clear();
+            }
+            if let Some(arc) = engine::ensure_engine() {
+                if let Ok(mut e) = arc.lock() {
+                    e.clear_composition();
                 }
             }
             schedule_commit(&shared, text);

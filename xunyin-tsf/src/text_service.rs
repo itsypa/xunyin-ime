@@ -41,6 +41,26 @@ fn is_candidate_select_key(vk: u32) -> bool {
     matches!(vk, 0x20 | 0x09 | 0x0D | 0x31..=0x39 | 0x61..=0x69)
 }
 
+/// 纯词：所有非空白字符都是字母/数字/汉字；带标点或符号的文本不算。
+fn is_pure_word(s: &str) -> bool {
+    let mut any = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if !c.is_alphanumeric() {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// 主键盘与小键盘上的标点/符号键。
+fn is_punctuation_vk(vk: u32) -> bool {
+    matches!(vk, 0xBA..=0xC0 | 0xDB..=0xDF | 0x6A..=0x6F)
+}
+
 /// v 模式可接受的输入字符（数字与四则运算符）。
 fn v_mode_char(vk: u32, mask: i32) -> Option<char> {
     let shift = mask & xunyin_rime::kRimeModifierShift != 0;
@@ -163,6 +183,8 @@ pub struct SharedState {
     /// 候选下标映射：显示下标（去掉叠加候选后的偏移）→ Rime 候选下标。
     /// 黑名单过滤掉候选后，靠它把选词下标对上（空表示恒等映射）。
     pub cand_map: Vec<usize>,
+    /// 追加在 Rime 候选之后的联想/长句预测候选。
+    pub assoc_tail: Vec<String>,
 }
 
 // SAFETY: 如模块注释所述，所有访问都发生在 TSF 线程；跨线程仅传递所有权。
@@ -308,11 +330,17 @@ impl TextService_Impl {
             // 映射用服务给的那份：删词黑名单过滤过候选后，显示下标和 Rime 下标不再
             // 一一对应。服务不可用时本地兜底选词就靠它，自己按恒等映射猜会选到旁边的词。
             let expect = candidates.len().saturating_sub(n_overlay);
-            st.cand_map = if r.cand_map.len() == expect {
-                r.cand_map.clone()
+            if !r.cand_map.is_empty() && r.cand_map.len() <= expect {
+                st.cand_map = r.cand_map.clone();
+                let tail_start = n_overlay + r.cand_map.len();
+                st.assoc_tail = candidates[tail_start..].to_vec();
+            } else if r.cand_map.is_empty() && r.overlay_len == candidates.len() {
+                st.cand_map = Vec::new();
+                st.assoc_tail.clear();
             } else {
-                (n_overlay..candidates.len()).collect()
-            };
+                st.cand_map = (n_overlay..candidates.len()).collect();
+                st.assoc_tail.clear();
+            }
         }
         // 上屏后还带候选 = 联想窗：没有组合串，要让它在提交完成后继续停留一会儿。
         let pinned = !commit.is_empty() && !candidates.is_empty();
@@ -913,6 +941,10 @@ impl TextService_Impl {
                 crate::tsf_log!("keydown: 顿号键 vk=0x{vk:02X} -> 直接上屏「、」");
                 let _ = self.schedule_edit(context, "", "、", 0);
                 crate::candidate_window::hide_candidates();
+                if let Ok(mut st) = self.shared.lock() {
+                    st.assoc.clear();
+                    st.last_commit = None;
+                }
                 return true;
             }
         }
@@ -1032,6 +1064,12 @@ impl TextService_Impl {
             );
         }
         if !consumed {
+            if is_punctuation_vk(vk) {
+                if let Ok(mut st) = self.shared.lock() {
+                    st.assoc.clear();
+                    st.last_commit = None;
+                }
+            }
             return false;
         }
         // 记录输入上下文与焦点文档（点击选字/候选窗定位依赖）
@@ -1063,33 +1101,36 @@ impl TextService_Impl {
         // 联想：学习「上一词 → 本词」，并取出本词之后的联想候选
         if !commit.is_empty() {
             let cfg = cached_cfg();
-            let prev = match self.shared.lock() {
-                Ok(mut st) => st.last_commit.take(),
-                Err(_) => None,
-            };
-            if cfg.input.enable_assoc {
-                // 隐私模式：只读已有联想，不写入新的「上一词 → 本词」关系。
-                if !cfg.input.private_mode {
-                    if let Some((p, t)) = &prev {
-                        if t.elapsed() < std::time::Duration::from_secs(5) {
-                            xunyin_rime::assoc::learn_and_maybe_save(p, &commit);
+            if is_pure_word(&commit) {
+                let prev = match self.shared.lock() {
+                    Ok(mut st) => st.last_commit.take(),
+                    Err(_) => None,
+                };
+                if cfg.input.enable_assoc {
+                    // 隐私模式：只读已有联想，不写入新的「上一词 → 本词」关系。
+                    if !cfg.input.private_mode {
+                        if let Some((p, t)) = &prev {
+                            if t.elapsed() < std::time::Duration::from_secs(5) {
+                                xunyin_rime::assoc::learn_and_maybe_save(p, &commit);
+                            }
                         }
                     }
                 }
-                let followers = if is_candidate_select_key(vk) {
-                    // 空格/数字/回车选词后不弹联想：用户要的是立刻上屏
-                    Vec::new()
-                } else {
-                    xunyin_rime::assoc::followers(&commit)
-                };
                 if let Ok(mut st) = self.shared.lock() {
-                    st.assoc = followers;
+                    // 联想候选供下一次「打字中」显示，上屏这一刻不弹出。
+                    st.assoc = if cfg.input.enable_assoc {
+                        xunyin_rime::assoc::followers(&commit)
+                    } else {
+                        Vec::new()
+                    };
+                    st.last_commit = Some((commit.clone(), std::time::Instant::now()));
                 }
-            } else if let Ok(mut st) = self.shared.lock() {
-                st.assoc.clear();
-            }
-            if let Ok(mut st) = self.shared.lock() {
-                st.last_commit = Some((commit.clone(), std::time::Instant::now()));
+            } else {
+                // 标点/符号上屏：清掉联想上下文，后续输入不再联想。
+                if let Ok(mut st) = self.shared.lock() {
+                    st.assoc.clear();
+                    st.last_commit = None;
+                }
             }
         }
         // 记录当前模式（候选窗状态标记：中/英、全/半角）
@@ -1166,7 +1207,7 @@ impl TextService_Impl {
         } else {
             let _ = self.schedule_edit(context, &preedit, &commit, caret);
         }
-        // 叠加候选：快捷输入（rq/sj/xq）→ 联想 → Rime 候选
+        // 叠加候选：快捷输入（rq/sj/xq）等 → Rime 候选 → 联想/长句预测
         let cfg = cached_cfg();
         let mut overlay: Vec<String> = Vec::new();
         let mut overlay_comments: Vec<String> = Vec::new();
@@ -1198,16 +1239,6 @@ impl TextService_Impl {
                 }
             }
         }
-        if overlay.is_empty() && cfg.input.enable_assoc && preedit.is_empty() {
-            let assoc = match self.shared.lock() {
-                Ok(st) => st.assoc.clone(),
-                Err(_) => Vec::new(),
-            };
-            for w in assoc {
-                overlay_comments.push("联想".into());
-                overlay.push(w);
-            }
-        }
         // 字体里没有字形的候选（例如 𠲍 U+20C8D）GDI 会画成空白，用户看到的
         // 是一条空选项、点下去却上屏一个看不见的字：直接不列出来（与服务侧一致）。
         let font_family = cfg.appearance.font_family.clone();
@@ -1226,7 +1257,7 @@ impl TextService_Impl {
         }
         // 黑名单：删掉的错词不再展示；顺带记下显示下标 → Rime 下标的映射
         let mut cand_map: Vec<usize> = Vec::with_capacity(candidates.len());
-        let (disp_candidates, disp_comments) = {
+        let (mut disp_candidates, mut disp_comments) = {
             let mut c = overlay.clone();
             let mut m = overlay_comments;
             for (i, (t, cm)) in candidates.into_iter().zip(comments.into_iter()).enumerate() {
@@ -1248,6 +1279,22 @@ impl TextService_Impl {
             }
             (c, m)
         };
+        // 联想只在「正在打字」时出现，并追加在 Rime 候选之后，避免按空格/数字
+        // 选词时误选联想词；上屏或输入标点后不联想。
+        let mut assoc_tail: Vec<String> = Vec::new();
+        if overlay.is_empty() && cfg.input.enable_assoc && commit.is_empty() && !preedit.is_empty() {
+            let assoc = match self.shared.lock() {
+                Ok(st) => st.assoc.clone(),
+                Err(_) => Vec::new(),
+            };
+            for w in assoc {
+                if !disp_candidates.contains(&w) && !assoc_tail.contains(&w) {
+                    assoc_tail.push(w.clone());
+                    disp_candidates.push(w);
+                    disp_comments.push("联想".into());
+                }
+            }
+        }
         // 高亮位置要按显示列表换算：selected 是 Rime 页内下标，而显示列表被
         // 黑名单过滤/叠加候选改过顺序，直接照搬会高亮到另一个词上。
         let disp_selected = if overlay.is_empty() {
@@ -1258,6 +1305,7 @@ impl TextService_Impl {
         if let Ok(mut st) = self.shared.lock() {
             st.overlay = overlay;
             st.cand_map = cand_map;
+            st.assoc_tail = assoc_tail;
         }
         let pinned = !commit.is_empty() && !disp_candidates.is_empty();
         self.update_candidates(disp_candidates, disp_comments, disp_selected, page, page_size, pinned);
