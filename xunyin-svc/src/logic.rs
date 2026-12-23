@@ -518,68 +518,9 @@ impl Logic {
         self.client_app.insert(client, name);
     }
 
-    /// 上屏后学习：记录「上一词 → 本词」与「前两词上下文 → 本词」，并计算联想/长句预测。
-    fn record_commit(&mut self, commit: &str, cfg: &xunyin_rime::XunyinConfig) {
-        if commit.is_empty() {
-            return;
-        }
-        // 标点/符号上屏后不联想：清掉上一次词留下的联想上下文，也不把带标点的
-        // 文本当成下一词的联想前词（避免「你好，」之后又冒出联想候选）。
-        if !is_pure_word(commit) {
-            self.reset_assoc_context();
-            return;
-        }
-        // 隐私模式只影响「是否写入」：已有联想表仍可用于只读提示，
-        // 但绝不新增/更新关联词与词频（UI 承诺「不记录学习与词频」）。
-        let allow_learning = !cfg.input.private_mode;
-        let show_assoc = cfg.input.enable_assoc;
-        let show_predict = cfg.input.enable_sentence_predict;
-        let learn_assoc = show_assoc && allow_learning;
-        let learn_predict = show_predict && allow_learning;
-        let old_last = self.last_commit.take();
-        let fresh_prev = old_last
-            .as_ref()
-            .filter(|(_, t)| t.elapsed() < std::time::Duration::from_secs(5));
-        if learn_assoc || learn_predict {
-            if let Some((p, _)) = fresh_prev {
-                // 关闭「词语联想」时不能偷偷把单词关系写进 assoc.txt（隐私设置要名副其实）；
-                // 长句预测只使用两词上下文自己的记录，不依赖这一条。
-                if learn_assoc {
-                    assoc::learn_and_maybe_save(p, commit);
-                }
-                if learn_predict {
-                    if let Some(second) = self.second_last_commit.as_ref() {
-                        let ctx = format!("{second} {p}");
-                        if ctx.chars().count() <= 8 && ctx != commit {
-                            assoc::learn_and_maybe_save(&ctx, commit);
-                        }
-                    }
-                }
-            }
-        }
-        self.second_last_commit = fresh_prev.map(|(p, _)| p.clone());
-        self.assoc_followers = if show_assoc {
-            assoc::followers(commit)
-        } else {
-            Vec::new()
-        };
-        self.predict_followers.clear();
-        if show_predict {
-            if let Some(second) = self.second_last_commit.as_ref() {
-                let ctx = format!("{second} {commit}");
-                if ctx.chars().count() <= 8 {
-                    for w in assoc::followers(&ctx) {
-                        if w != commit
-                            && !self.assoc_followers.contains(&w)
-                            && !self.predict_followers.contains(&w)
-                        {
-                            self.predict_followers.push(w);
-                        }
-                    }
-                }
-            }
-        }
-        self.last_commit = Some((commit.to_string(), std::time::Instant::now()));
+    /// 已彻底移除词语联想与长句预测：上屏不再学习联想，也不再计算联想候选。
+    fn record_commit(&mut self, _commit: &str, _cfg: &xunyin_rime::XunyinConfig) {
+        self.reset_assoc_context();
     }
 
     /// 清空联想上下文（标点输入或不消费的标点按键之后调用）。
@@ -1006,37 +947,10 @@ impl Logic {
             f_c.push(t);
             f_m.push(m);
         }
-        // 联想/长句预测只在「正在打字」时出现：组合串非空且本次没有上屏。
-        // 必须追加在 Rime 候选之后——放在前面会被当成第 1/2 个候选，按空格或数字
-        // 选词时会先选中联想的词，而不是用户正在打的那个词。
-        let mut tail: Vec<String> = Vec::new();
-        let mut tail_comments: Vec<String> = Vec::new();
-        if overlay.is_empty() && commit.is_empty() && !preedit.is_empty() {
-            if cfg.input.enable_assoc {
-                for w in self.assoc_followers.clone() {
-                    if !overlay.contains(&w)
-                        && !f_c.contains(&w)
-                        && !tail.contains(&w)
-                    {
-                        tail.push(w);
-                        tail_comments.push("联想".into());
-                    }
-                }
-            }
-            if cfg.input.enable_sentence_predict {
-                for w in self.predict_followers.clone() {
-                    if !overlay.contains(&w)
-                        && !f_c.contains(&w)
-                        && !tail.contains(&w)
-                    {
-                        tail.push(w);
-                        tail_comments.push("长句预测".into());
-                    }
-                }
-            }
-        }
-        retain_readable(&mut tail, &mut tail_comments, &font_family);
-        self.assoc_tail = tail.clone();
+        // 已移除联想/长句预测：候选列表只包含叠加候选与 Rime 候选。
+        let tail: Vec<String> = Vec::new();
+        let tail_comments: Vec<String> = Vec::new();
+        self.assoc_tail.clear();
         out.preedit = preedit;
         out.caret = caret;
         out.commit = commit;
@@ -1574,52 +1488,22 @@ mod privacy_tests {
     use super::*;
     use std::time::Instant;
 
-    /// 隐私模式必须同时挡住单词联想和两词上下文预测的写入；
-    /// 关闭隐私模式后同样的行为立即恢复。
+    /// 联想已彻底禁用：即使配置里仍残留旧的联想/预测开关，也不再学习关系或生成候选。
     #[test]
-    fn private_mode_blocks_assoc_and_prediction_learning() {
+    fn association_and_prediction_are_disabled() {
         let mut l = Logic::new();
         let mut cfg = xunyin_rime::XunyinConfig::default();
         cfg.input.enable_assoc = true;
         cfg.input.enable_sentence_predict = true;
-        cfg.input.private_mode = true;
-
+        cfg.input.private_mode = false;
         let prev = "测qz";
         let second = "甲测";
         let commit = "乙测";
-        let private_ctx = format!("{second} {prev}");
-        // 隐私模式下：已有表只读，不新学单词关系或上下文关系
         l.second_last_commit = Some(second.to_string());
         l.last_commit = Some((prev.to_string(), Instant::now()));
         l.record_commit(commit, &cfg);
         assert!(!assoc::followers(prev).iter().any(|w| w == commit));
-        assert!(!assoc::followers(&private_ctx).iter().any(|w| w == commit));
-
-        // 关闭隐私模式：同一序列会写入两层关系
-        cfg.input.private_mode = false;
-        l.second_last_commit = Some(second.to_string());
-        l.last_commit = Some((prev.to_string(), Instant::now()));
-        l.record_commit(commit, &cfg);
-        assert!(assoc::followers(prev).iter().any(|w| w == commit));
-        assert!(assoc::followers(&private_ctx).iter().any(|w| w == commit));
-    }
-
-    /// 只开启「长句预测」、关闭「词语联想」时，不应写入单词联想记录。
-    #[test]
-    fn prediction_only_does_not_write_single_word_assoc() {
-        let mut l = Logic::new();
-        let mut cfg = xunyin_rime::XunyinConfig::default();
-        cfg.input.enable_assoc = false;
-        cfg.input.enable_sentence_predict = true;
-        cfg.input.private_mode = false;
-        let prev = "丙qz";
-        let second = "丁测";
-        let commit = "戊测";
-        l.second_last_commit = Some(second.to_string());
-        l.last_commit = Some((prev.to_string(), Instant::now()));
-        l.record_commit(commit, &cfg);
-        assert!(!assoc::followers(prev).iter().any(|w| w == commit));
-        let ctx = format!("{second} {prev}");
-        assert!(assoc::followers(&ctx).iter().any(|w| w == commit));
+        assert!(l.assoc_followers.is_empty());
+        assert!(l.predict_followers.is_empty());
     }
 }

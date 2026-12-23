@@ -1098,39 +1098,12 @@ impl TextService_Impl {
         }
         let commit = custom_commit.unwrap_or_else(|| eng.get_commit_text());
         let snapshot = eng.get_context();
-        // 联想：学习「上一词 → 本词」，并取出本词之后的联想候选
+        // 联想已彻底移除：本地兜底路径同样不学习、不显示任何联想候选。
         if !commit.is_empty() {
-            let cfg = cached_cfg();
-            if is_pure_word(&commit) {
-                let prev = match self.shared.lock() {
-                    Ok(mut st) => st.last_commit.take(),
-                    Err(_) => None,
-                };
-                if cfg.input.enable_assoc {
-                    // 隐私模式：只读已有联想，不写入新的「上一词 → 本词」关系。
-                    if !cfg.input.private_mode {
-                        if let Some((p, t)) = &prev {
-                            if t.elapsed() < std::time::Duration::from_secs(5) {
-                                xunyin_rime::assoc::learn_and_maybe_save(p, &commit);
-                            }
-                        }
-                    }
-                }
-                if let Ok(mut st) = self.shared.lock() {
-                    // 联想候选供下一次「打字中」显示，上屏这一刻不弹出。
-                    st.assoc = if cfg.input.enable_assoc {
-                        xunyin_rime::assoc::followers(&commit)
-                    } else {
-                        Vec::new()
-                    };
-                    st.last_commit = Some((commit.clone(), std::time::Instant::now()));
-                }
-            } else {
-                // 标点/符号上屏：清掉联想上下文，后续输入不再联想。
-                if let Ok(mut st) = self.shared.lock() {
-                    st.assoc.clear();
-                    st.last_commit = None;
-                }
+            if let Ok(mut st) = self.shared.lock() {
+                st.assoc.clear();
+                st.last_commit = None;
+                st.assoc_tail.clear();
             }
         }
         // 记录当前模式（候选窗状态标记：中/英、全/半角）
@@ -1279,22 +1252,8 @@ impl TextService_Impl {
             }
             (c, m)
         };
-        // 联想只在「正在打字」时出现，并追加在 Rime 候选之后，避免按空格/数字
-        // 选词时误选联想词；上屏或输入标点后不联想。
-        let mut assoc_tail: Vec<String> = Vec::new();
-        if overlay.is_empty() && cfg.input.enable_assoc && commit.is_empty() && !preedit.is_empty() {
-            let assoc = match self.shared.lock() {
-                Ok(st) => st.assoc.clone(),
-                Err(_) => Vec::new(),
-            };
-            for w in assoc {
-                if !disp_candidates.contains(&w) && !assoc_tail.contains(&w) {
-                    assoc_tail.push(w.clone());
-                    disp_candidates.push(w);
-                    disp_comments.push("联想".into());
-                }
-            }
-        }
+        // 联想已彻底移除：只显示快捷输入、短语与 Rime 候选。
+        let assoc_tail: Vec<String> = Vec::new();
         // 高亮位置要按显示列表换算：selected 是 Rime 页内下标，而显示列表被
         // 黑名单过滤/叠加候选改过顺序，直接照搬会高亮到另一个词上。
         let disp_selected = if overlay.is_empty() {

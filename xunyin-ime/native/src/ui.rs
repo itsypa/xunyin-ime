@@ -434,13 +434,11 @@ enum Id {
     UpdateInstall,
     DeleteKeyCombo,
     SwitchComment,
-    SwitchAssoc,
     SwitchQuick,
     SwitchPerApp,
     SwitchEmoji,
     SwitchEnglish,
     SwitchPhrase,
-    SwitchPredict,
     SwitchCorrection,
     SwitchSync,
     Fuzzy(usize),
@@ -504,7 +502,7 @@ const PAGES: [PageDef; 33] = [
     PageDef { icon: "\u{E765}", title: "输入方案", subtitle: "默认输入方案与每页候选数", group: "输入" },
     PageDef { icon: "\u{E8D4}", title: "输入模式", subtitle: "全半角、中英标点、默认中英与按应用记忆", group: "输入" },
     PageDef { icon: "\u{E8B7}", title: "候选来源", subtitle: "Emoji、英文单词与自定义短语候选", group: "输入" },
-    PageDef { icon: "\u{E9D9}", title: "学习与联想", subtitle: "用户词典自学习、词语联想与长句预测", group: "输入" },
+    PageDef { icon: "\u{E9D9}", title: "用户词典", subtitle: "用户词典自学习与词频", group: "输入" },
     PageDef { icon: "\u{E765}", title: "快捷输入", subtitle: "rq / sj / v 算式等快捷输入", group: "输入" },
     PageDef { icon: "\u{E8D2}", title: "模糊音", subtitle: "相近读音一并匹配；开启后重建索引生效", group: "输入" },
     PageDef { icon: "\u{E8D2}", title: "拼写纠错", subtitle: "重复按键与英文尾缀的受控纠错", group: "输入" },
@@ -2769,10 +2767,6 @@ impl App {
                 self.cfg.appearance.show_comment = !self.cfg.appearance.show_comment;
                 self.mark_dirty();
             }
-            Id::SwitchAssoc => {
-                self.cfg.input.enable_assoc = !self.cfg.input.enable_assoc;
-                self.mark_dirty();
-            }
             Id::SwitchQuick => {
                 self.cfg.input.enable_quick_input = !self.cfg.input.enable_quick_input;
                 self.mark_dirty();
@@ -2797,10 +2791,6 @@ impl App {
             }
             Id::SwitchPhrase => {
                 self.cfg.input.enable_custom_phrase = !self.cfg.input.enable_custom_phrase;
-                self.mark_dirty();
-            }
-            Id::SwitchPredict => {
-                self.cfg.input.enable_sentence_predict = !self.cfg.input.enable_sentence_predict;
                 self.mark_dirty();
             }
             Id::SwitchCorrection => {
@@ -4551,19 +4541,17 @@ fn draw_candidate_source(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i3
     col.bottom() + app.s(16)
 }
 
-/// 学习与联想：自学习、词语联想与长句预测。
+/// 用户词典：仅保留用户词典自学习，不提供联想。
 fn draw_learning(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let y0 = page_header(app, dc, x0, y0, w);
     let mut col = app.column(x0, y0, w);
-    let assist = app.card_h(3);
+    let assist = app.card_h(1);
     let (x, cy0, col_w) = col.next(assist);
-    let cy = app.card(dc, x, cy0, col_w, assist, "学习与联想", "");
+    let cy = app.card(dc, x, cy0, col_w, assist, "用户词典", "");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
     for (i, (label, desc, id, on)) in [
         ("用户词典自学习", "记住新词与词频", Id::SwitchLearn, app.cfg.input.enable_user_dict),
-        ("词语联想", "上屏后提示下一个词", Id::SwitchAssoc, app.cfg.input.enable_assoc),
-        ("长句预测", "用前两次上屏预测下一词", Id::SwitchPredict, app.cfg.input.enable_sentence_predict),
     ]
     .into_iter()
     .enumerate()
@@ -5569,7 +5557,7 @@ fn draw_sync(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let mut col = app.column(x0, y0, w);
     let sync_h = app.card_h_inner(app.s(ROW_H + 8 + 32 + 8 + 32 + 8 + 32 + 8 + 34 + 8 + 20));
     let (x, cy0, col_w) = col.next(sync_h);
-    let cy = app.card(dc, x, cy0, col_w, sync_h, "加密同步", "同步配置、自定义短语与联想词");
+    let cy = app.card(dc, x, cy0, col_w, sync_h, "加密同步", "同步配置与自定义短语");
     let inner = col_w - app.s(36);
     let lx = x + app.s(18);
     app.row_toggle(
@@ -5616,7 +5604,7 @@ fn draw_privacy_mode(app: &mut App, dc: HDC, x0: i32, y0: i32, w: i32) -> i32 {
     let mut col = app.column(x0, y0, w);
     let h = app.card_h(1);
     let (x, cy0, col_w) = col.next(h);
-    let cy = app.card(dc, x, cy0, col_w, h, "隐私模式", "开启后不记录新词、词频与联想学习");
+    let cy = app.card(dc, x, cy0, col_w, h, "隐私模式", "开启后不记录新词与词频");
     let inner = col_w - app.s(36);
     app.row_toggle(
         dc,
