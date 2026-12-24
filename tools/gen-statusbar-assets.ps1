@@ -5,39 +5,43 @@
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 
-# 状态栏资源生成（参照 WindInput 工具栏规格）：
-#   条厚 30dp、左侧拖动柄 12dp、每格 30dp；白底 245 alpha、圆角 = 厚度×0.3、1dp 同色边框；
-#   格内高亮胶囊内缩（横条：左右各 inset/2、上下各 inset，inset=4）；
-#   中文模式格 = 主题蓝底 + 白字；悬停 = 极淡黑（alpha 13）。
-#   图标为单色 alpha 蒙版（运行时按主题/激活色 tint），文字同理。
-# 资源按 2 倍分辨率渲染（逻辑 132x30 @96dpi → 264x60），运行时按显示器 DPI 缩放。
+# 状态栏资源生成（2 倍预渲染，运行时按 DPI 缩放）
+# 形制：悬浮胶囊，条厚 32dp、拖动柄 14dp、每格 32dp（共 5 格）。
+# 背景：柔和竖向渐变 + 1px 浅色描边 + 顶部内高光，圆角为完整半圆。
+# 激活/悬停：格内圆角胶囊（内缩 2dp）；激活态为蓝青渐变 + 内高光边。
+# 图标与文字均为白色 alpha 蒙版，运行时按状态 tint。
 
 $S = 2
-$CELL = 30
-$GRIP = 12
-$H = 30
-$W = $GRIP + $CELL * 5          # 162：拖动柄 + 中/英 + 标点 + 全半角 + 符号 + 设置
-$AW = $W * $S                    # 264
-$AH = $H * $S                    # 60
-$Tile = $CELL * $S               # 60（单格 tile 尺寸）
+$CELL = 32
+$GRIP = 14
+$H = 32
+$W = $GRIP + $CELL * 5          # 174：拖动柄 + 中/英 + 标点 + 全半角 + 符号 + 设置
+$AW = $W * $S                    # 348
+$AH = $H * $S                    # 64
+$Tile = $CELL * $S               # 64（单格 tile 尺寸）
 
 $out = $OutDir
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
-# 颜色（对齐 WindInput toolbar.rs 默认主题）
-$BG    = [System.Drawing.Color]::FromArgb(245, 255, 255, 255)   # 白色半透明底
-$SEP   = [System.Drawing.Color]::FromArgb(255, 214, 214, 220)   # 边框/分隔线
-$GRIPC = [System.Drawing.Color]::FromArgb(255, 186, 186, 194)   # 拖动柄点
-$HL_BG = [System.Drawing.Color]::FromArgb(255, 66, 133, 244)    # 激活蓝
-# 悬停胶囊：原来只有 13/255 的黑（≈5% 压暗，肉眼几乎看不出，用户反馈"不支持悬停"），
-# 改成与主题蓝同族的淡蓝灰，悬停时一眼能看出高亮
-$HOVER = [System.Drawing.Color]::FromArgb(255, 232, 240, 254)    # 悬停淡蓝 #F0E8FE(BGR)
-$CLEAR = [System.Drawing.Color]::FromArgb(0, 0, 0, 0)
+# 颜色（ARGB）
+$BG_TOP   = [System.Drawing.Color]::FromArgb(250, 253, 254, 255)
+$BG_BOT   = [System.Drawing.Color]::FromArgb(250, 242, 246, 252)
+$BORDER   = [System.Drawing.Color]::FromArgb(255, 209, 219, 232)
+$INNER_HI = [System.Drawing.Color]::FromArgb(165, 255, 255, 255)
+$INNER_SH = [System.Drawing.Color]::FromArgb(52, 96, 122, 160)
+$GRIPC    = [System.Drawing.Color]::FromArgb(255, 166, 179, 197)
+$ACT_A    = [System.Drawing.Color]::FromArgb(255, 92, 157, 249)
+$ACT_B    = [System.Drawing.Color]::FromArgb(255, 42, 109, 224)
+$ACT_HI   = [System.Drawing.Color]::FromArgb(120, 255, 255, 255)
+$HOVER_BG = [System.Drawing.Color]::FromArgb(255, 233, 242, 254)
+$HOVER_BD = [System.Drawing.Color]::FromArgb(255, 205, 223, 250)
 
 function New-Bmp([int]$bw, [int]$bh) {
     $b = New-Object System.Drawing.Bitmap($bw, $bh, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g = [System.Drawing.Graphics]::FromImage($b)
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
     $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
     return @{ Bmp = $b; G = $g }
 }
@@ -71,19 +75,39 @@ function RoundRect([float]$x, [float]$y, [float]$w, [float]$h, [float]$r) {
     return $p
 }
 
-# ── 整条背景：白底圆角 + 1px 边框 + 左侧拖动柄点阵 ──────────────────────────
+function New-GradientBrush([System.Drawing.RectangleF]$r, [System.Drawing.Color]$c1, [System.Drawing.Color]$c2, [float]$angle) {
+    $b = New-Object System.Drawing.Drawing2D.LinearGradientBrush($r, $c1, $c2, $angle)
+    return $b
+}
+
+# ── 整条背景：柔和渐变胶囊 + 描边 + 顶部内高光 + 左侧拖动柄点阵 ─────────────
 function Make-BarBg() {
     $ctx = New-Bmp $AW $AH
     $g = $ctx.G
-    $radius = $AH * 0.30
+    $radius = ($AH - 1) / 2.0
     $body = RoundRect 0.5 0.5 ($AW - 1) ($AH - 1) $radius
-    $g.FillPath((New-Object System.Drawing.SolidBrush($BG)), $body)
-    $pen = New-Object System.Drawing.Pen($SEP, 1)
+    $rect = New-Object System.Drawing.RectangleF(0, 0, $AW, $AH)
+    $grad = New-GradientBrush $rect $BG_TOP $BG_BOT 90
+    $g.FillPath($grad, $body)
+    $grad.Dispose()
+    # 1px 外描边
+    $pen = New-Object System.Drawing.Pen($BORDER, 1.2)
     $g.DrawPath($pen, $body)
-    $pen.Dispose(); $body.Dispose()
-    # 拖动柄：2 列 × 3 行，点径 2dp、间距 4dp，居中于 12dp 宽的柄区
-    $dot = 2.0 * $S
-    $gap = 4.0 * $S
+    $pen.Dispose()
+    # 顶部内高光（只露上半段，营造玻璃质感）
+    $hiPath = RoundRect 2.0 1.5 ($AW - 4.0) ($AH - 3.0) ($radius - 1.5)
+    $hiPen = New-Object System.Drawing.Pen($INNER_HI, 1.2)
+    $g.DrawPath($hiPen, $hiPath)
+    $hiPen.Dispose(); $hiPath.Dispose()
+    # 底部极淡内阴影
+    $shPath = RoundRect 3.0 3.0 ($AW - 6.0) ($AH - 5.0) ($radius - 2.0)
+    $shPen = New-Object System.Drawing.Pen($INNER_SH, 1.0)
+    $g.DrawPath($shPen, $shPath)
+    $shPen.Dispose(); $shPath.Dispose()
+    $body.Dispose()
+    # 拖动柄：2 列 × 3 行小圆点，居中于柄区
+    $dot = 1.9 * $S
+    $gap = 3.3 * $S
     $cx = ($GRIP * $S) / 2.0
     $cy = $AH / 2.0
     $brush = New-Object System.Drawing.SolidBrush($GRIPC)
@@ -91,34 +115,73 @@ function Make-BarBg() {
         for ($col = 0; $col -lt 2; $col++) {
             $x = $cx + ($col - 0.5) * $gap - $dot / 2
             $y = $cy + ($row - 1) * $gap - $dot / 2
-            $g.FillEllipse($brush, $x, $y, $dot, $dot)
+            $g.FillEllipse($brush, [float]$x, [float]$y, [float]$dot, [float]$dot)
         }
     }
     $brush.Dispose()
     Save-Bgra $ctx "bar_bg"
 }
 
-# ── 单格高亮 tile（悬停 / 激活）：横条胶囊内缩 inset=4 ──────────────────────
+# ── 单格高亮 tile：圆角胶囊，内缩 2dp（2x 下 4px）────────────────────────────
 function Make-CellTile([string]$name, [System.Drawing.Color]$color) {
     $ctx = New-Bmp $Tile $Tile
     $g = $ctx.G
-    $inset = 4 * $S
+    $inset = 2.0 * $S
     $x = $inset / 2.0
     $y = [float]$inset
     $w = $Tile - $inset
     $hh = $Tile - $inset * 2
-    $r = [Math]::Min($w, $hh) * 0.30
+    $r = [Math]::Min($w, $hh) * 0.34
     $p = RoundRect $x $y $w $hh $r
     $g.FillPath((New-Object System.Drawing.SolidBrush($color)), $p)
     $p.Dispose()
     Save-Bgra $ctx $name
 }
 
-# ── 图标蒙版（白色 + alpha，运行时 tint）────────────────────────────────────
+function Make-ActiveTile() {
+    $ctx = New-Bmp $Tile $Tile
+    $g = $ctx.G
+    $inset = 2.0 * $S
+    $x = $inset / 2.0
+    $y = [float]$inset
+    $w = $Tile - $inset
+    $hh = $Tile - $inset * 2
+    $r = [Math]::Min($w, $hh) * 0.34
+    $p = RoundRect $x $y $w $hh $r
+    $rect = New-Object System.Drawing.RectangleF($x, $y, $w, $hh)
+    $grad = New-GradientBrush $rect $ACT_A $ACT_B 55
+    $g.FillPath($grad, $p)
+    $grad.Dispose()
+    # 内高光边
+    $inner = RoundRect ($x + 1.6) ($y + 1.6) ($w - 3.2) ($hh - 3.2) ($r - 1.6)
+    $pen = New-Object System.Drawing.Pen($ACT_HI, 1.2)
+    $g.DrawPath($pen, $inner)
+    $pen.Dispose(); $inner.Dispose(); $p.Dispose()
+    Save-Bgra $ctx "cell_active"
+}
+
+function Make-HoverTile() {
+    $ctx = New-Bmp $Tile $Tile
+    $g = $ctx.G
+    $inset = 2.0 * $S
+    $x = $inset / 2.0
+    $y = [float]$inset
+    $w = $Tile - $inset
+    $hh = $Tile - $inset * 2
+    $r = [Math]::Min($w, $hh) * 0.34
+    $p = RoundRect $x $y $w $hh $r
+    $g.FillPath((New-Object System.Drawing.SolidBrush($HOVER_BG)), $p)
+    $pen = New-Object System.Drawing.Pen($HOVER_BD, 1.2)
+    $g.DrawPath($pen, $p)
+    $pen.Dispose(); $p.Dispose()
+    Save-Bgra $ctx "cell_hover"
+}
+
+# ── 图标蒙版工具 ──────────────────────────────────────────────────────────────
 function Make-Icon([string]$name, [scriptblock]$draw) {
     $ctx = New-Bmp $Tile $Tile
     $g = $ctx.G
-    $size = 12.0 * $S
+    $size = 13.0 * $S
     $cx = $Tile / 2.0
     $cy = $Tile / 2.0
     $white = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
@@ -128,51 +191,55 @@ function Make-Icon([string]$name, [scriptblock]$draw) {
 }
 
 Make-BarBg
-Make-CellTile "cell_hover" $HOVER
-Make-CellTile "cell_active" $HL_BG
+Make-HoverTile
+Make-ActiveTile
 
-# 设置：齿轮（8 齿 + 中心镂空）
+# 设置：精致齿轮（8 齿 + 圆环中心镂空）
 Make-Icon "icon_gear" {
     param($g, $cx, $cy, $size, $brush)
-    $r = $size * 0.34
-    $g.FillEllipse($brush, $cx - $r, $cy - $r, $r * 2, $r * 2)
+    $ringR = $size * 0.36
+    $holeR = $size * 0.15
     $toothW = $size * 0.20
-    $toothH = $size * 0.26
+    $toothH = $size * 0.30
+    # 8 个圆角齿
     for ($i = 0; $i -lt 8; $i++) {
         $ang = $i * 45.0 * [Math]::PI / 180.0
-        $tx = $cx + [Math]::Cos($ang) * ($r * 1.12)
-        $ty = $cy + [Math]::Sin($ang) * ($r * 1.12)
+        $tx = $cx + [Math]::Cos($ang) * ($ringR * 1.06)
+        $ty = $cy + [Math]::Sin($ang) * ($ringR * 1.06)
         $state = $g.Save()
         $g.TranslateTransform([float]$tx, [float]$ty)
         $g.RotateTransform([float]($i * 45.0))
-        $g.FillRectangle($brush, [float](-$toothW / 2), [float](-$toothH / 2), [float]$toothW, [float]$toothH)
+        $tp = RoundRect ([float](-$toothW / 2)) ([float](-$toothH / 2)) ([float]$toothW) ([float]$toothH) ([float]($toothW * 0.32))
+        $g.FillPath($brush, $tp)
+        $tp.Dispose()
         $g.Restore($state)
     }
+    $g.FillEllipse($brush, [float]($cx - $ringR), [float]($cy - $ringR), [float]($ringR * 2), [float]($ringR * 2))
     $g.CompositingMode = [System.Drawing.Drawing2D.CompositingMode]::SourceCopy
     $er = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(0, 0, 0, 0))
-    $hr = $size * 0.16
-    $g.FillEllipse($er, $cx - $hr, $cy - $hr, $hr * 2, $hr * 2)
+    $g.FillEllipse($er, [float]($cx - $holeR), [float]($cy - $holeR), [float]($holeR * 2), [float]($holeR * 2))
+    $g.FillEllipse($er, [float]($cx - $ringR * 0.62), [float]($cy - $ringR * 0.62), [float]($ringR * 1.24), [float]($ringR * 1.24))
     $er.Dispose()
     $g.CompositingMode = [System.Drawing.Drawing2D.CompositingMode]::SourceOver
+    # 重新画一个细圆环，保持中心镂空 + 环形本体
+    $ringPen = New-Object System.Drawing.Pen([System.Drawing.Color]::White, [float]($size * 0.15))
+    $g.DrawEllipse($ringPen, [float]($cx - $ringR * 0.86), [float]($cy - $ringR * 0.86), [float]($ringR * 1.72), [float]($ringR * 1.72))
+    $ringPen.Dispose()
 }
 
-# ── 文字蒙版：中 / 英 / 标点（白色 + alpha，运行时 tint）────────────────────
-# 中/英用汉字最直观；全半角见下面的月亮图标。
-function Make-Glyph([string]$text, [string]$name, [double]$fontPx = 18.0) {
-    # 先画到临时画布量出**墨迹包围盒**，再按墨迹居中贴进方格。
-    # 必要性：全角标点（，。）的墨迹天生挤在字框左下角，直接居中排版会显得
-    # 又小又偏下；中文汉字的墨迹也不是严格居中。按墨迹居中后整排图标才对得齐。
+# ── 文字蒙版：中 / 英（加粗、按墨迹居中）──────────────────────────────────────
+function Make-Glyph([string]$text, [string]$name, [double]$fontPx = 17.0, [System.Drawing.FontStyle]$style = [System.Drawing.FontStyle]::Bold) {
     $tmpSize = 160
     $tmp = New-Object System.Drawing.Bitmap($tmpSize, $tmpSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $tg = [System.Drawing.Graphics]::FromImage($tmp)
+    $tg.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
     $tg.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
     $sf = New-Object System.Drawing.StringFormat
     $sf.Alignment = [System.Drawing.StringAlignment]::Center
     $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
-    $f = New-Object System.Drawing.Font("Microsoft YaHei UI", ($fontPx * $S), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+    $f = New-Object System.Drawing.Font("Microsoft YaHei UI", ($fontPx * $S), $style, [System.Drawing.GraphicsUnit]::Pixel)
     $tg.DrawString($text, $f, [System.Drawing.Brushes]::White, (New-Object System.Drawing.RectangleF(0, 0, $tmpSize, $tmpSize)), $sf)
     $f.Dispose()
-    # 量墨迹
     $minX = $tmpSize; $maxX = -1; $minY = $tmpSize; $maxY = -1
     for ($y = 0; $y -lt $tmpSize; $y++) {
         for ($x = 0; $x -lt $tmpSize; $x++) {
@@ -198,31 +265,38 @@ function Make-Glyph([string]$text, [string]$name, [double]$fontPx = 18.0) {
 
 Make-Glyph "中" "glyph_zhong"
 Make-Glyph "英" "glyph_ying"
-Make-Glyph "※" "glyph_symbol"
+
+# ── 符号面板图标：2×2 圆角方块（比 ※ 更现代易辨认）──────────────────────────
+Make-Icon "glyph_symbol" {
+    param($g, $cx, $cy, $size, $brush)
+    $sq = $size * 0.36
+    $gap = $size * 0.16
+    $total = $sq * 2 + $gap
+    $x0 = $cx - $total / 2
+    $y0 = $cy - $total / 2
+    $r = $sq * 0.26
+    for ($row = 0; $row -lt 2; $row++) {
+        for ($col = 0; $col -lt 2; $col++) {
+            $p = RoundRect ($x0 + $col * ($sq + $gap)) ($y0 + $row * ($sq + $gap)) $sq $sq $r
+            $g.FillPath($brush, $p)
+            $p.Dispose()
+        }
+    }
+}
 
 # ── 全角 / 半角：满月 / 半月（白 + alpha 蒙版，运行时 tint）──────────────────
-# 全角 = 满月（实心圆），半角 = 半月（月牙）。这是中文输入法通行的隐喻
-# （搜狗、微软拼音都一样），比「全/半」两个字更省地方、也更容易一眼分辨。
-# 月牙用「画满圆 → 用 SourceCopy 擦掉一个偏移的圆」得到，与齿轮中心镂空同一手法。
-# 擦除圆的偏移方向 = 缺口朝向：dxFrac/dyFrac 是相对直径的比例。
-#   缺口朝左   = (-0.40,  0.00)
-#   缺口朝上   = ( 0.00, -0.40)
-#   缺口朝左上 = (-0.283, -0.283)（45° 斜躺，半角用的就是这个）
-function Make-Moon([string]$name, [bool]$full, [double]$diaPx = 15.0, [double]$dxFrac = -0.40, [double]$dyFrac = 0.0) {
-    # 先画到大画布，再按**墨迹包围盒**居中贴进方格：月牙的墨迹天生偏左，
-    # 直接按几何中心摆放，格子里会明显偏左（与按墨迹居中的中/英图标对不齐）。
+function Make-Moon([string]$name, [bool]$full, [double]$diaPx = 15.5, [double]$dxFrac = -0.40, [double]$dyFrac = 0.0) {
     $tmpSize = 120
     $tmp = New-Object System.Drawing.Bitmap($tmpSize, $tmpSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g = [System.Drawing.Graphics]::FromImage($tmp)
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
     $d = $diaPx * $S
     $cx = $tmpSize / 2.0
     $cy = $tmpSize / 2.0
     $white = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
     $g.FillEllipse($white, [float]($cx - $d / 2), [float]($cy - $d / 2), [float]$d, [float]$d)
     if (-not $full) {
-        # 擦除圆比满月略大并向缺口方向偏移 40% 直径：反方向留下约 0.39d 厚的
-        # 月牙主体，上下两只角自然收细。
         $g.CompositingMode = [System.Drawing.Drawing2D.CompositingMode]::SourceCopy
         $er = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(0, 0, 0, 0))
         $ed = $d * 1.02
@@ -233,7 +307,6 @@ function Make-Moon([string]$name, [bool]$full, [double]$diaPx = 15.0, [double]$d
         $g.CompositingMode = [System.Drawing.Drawing2D.CompositingMode]::SourceOver
     }
     $white.Dispose(); $g.Dispose()
-
     $minX = $tmpSize; $maxX = -1; $minY = $tmpSize; $maxY = -1
     for ($y = 0; $y -lt $tmpSize; $y++) {
         for ($x = 0; $x -lt $tmpSize; $x++) {
@@ -257,11 +330,11 @@ function Make-Moon([string]$name, [bool]$full, [double]$diaPx = 15.0, [double]$d
     Save-Bgra $ctx $name
 }
 
-Make-Moon "glyph_quan" $true                        # 全角：满月（实心圆）
-Make-Moon "glyph_ban" $false 16.5 -0.283 -0.283     # 半角：躺倒的半月（缺口朝左上 45°）
+Make-Moon "glyph_quan" $true 15.2
+Make-Moon "glyph_ban" $false 17.0 -0.283 -0.283
 
-# 把单个字符画到临时画布并按墨迹裁成紧致位图（返回位图与尺寸）。
-function Render-Ink([string]$text, [double]$fontPx) {
+# ── 标点格：按墨迹并排 ────────────────────────────────────────────────────────
+function Render-Ink([string]$text, [double]$fontPx, [System.Drawing.FontStyle]$style = [System.Drawing.FontStyle]::Regular) {
     $sz = 160
     $tmp = New-Object System.Drawing.Bitmap($sz, $sz, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g = [System.Drawing.Graphics]::FromImage($tmp)
@@ -269,7 +342,7 @@ function Render-Ink([string]$text, [double]$fontPx) {
     $sf = New-Object System.Drawing.StringFormat
     $sf.Alignment = [System.Drawing.StringAlignment]::Center
     $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
-    $f = New-Object System.Drawing.Font("Microsoft YaHei UI", ($fontPx * $S), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+    $f = New-Object System.Drawing.Font("Microsoft YaHei UI", ($fontPx * $S), $style, [System.Drawing.GraphicsUnit]::Pixel)
     $g.DrawString($text, $f, [System.Drawing.Brushes]::White, (New-Object System.Drawing.RectangleF(0, 0, $sz, $sz)), $sf)
     $f.Dispose(); $g.Dispose()
     $minX = $sz; $maxX = -1; $minY = $sz; $maxY = -1
@@ -297,8 +370,7 @@ function Render-Ink([string]$text, [double]$fontPx) {
     return @{ Bmp = $tight; W = $w; H = $h }
 }
 
-# 标点格：两枚标点**按墨迹并排**，间距固定（全角标点自带全角字宽，直接排版会离得老远）
-function Make-PunctGlyph([string]$a, [string]$b, [string]$name, [double]$fontPx = 18.0, [int]$gap = 4) {
+function Make-PunctGlyph([string]$a, [string]$b, [string]$name, [double]$fontPx = 20.5, [int]$gap = 3) {
     $ia = Render-Ink $a $fontPx
     $ib = Render-Ink $b $fontPx
     if ($ia.W -eq 0 -or $ib.W -eq 0) { throw "标点字形渲染失败: $a / $b" }

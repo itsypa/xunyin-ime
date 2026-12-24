@@ -2,14 +2,15 @@
 
 //! 状态栏（参照 WindInput 工具栏规格实现）。
 //!
-//! 形制：横向圆角小条，条厚 30dp，左侧 12dp 拖动柄（2×3 点阵），
-//! 之后每格 30dp：中/英（文字，中文模式蓝底白字）、标点（矢量图标，全/半角换图）、
-//! 全半角（满月=全角 / 弯月=半角）、符号（※ 图标，面板打开时蓝底）、
-//! 设置（齿轮，颜色更淡）。
+//! 形制：横向悬浮胶囊，条厚 32dp，左侧 14dp 拖动柄（2×3 点阵），
+//! 之后每格 32dp：中/英（加粗文字，中文模式蓝青渐变胶囊白字）、标点（按墨迹并排图标）、
+//! 全半角（满月=全角 / 弯月=半角）、符号（2×2 圆角方块图标，面板打开时蓝底）、
+//! 设置（细齿轮，颜色更淡）。
 //!
-//! 渲染：资源按 2 倍分辨率预渲染（白底 245 alpha、圆角=厚度×0.3、1dp 同色边框、
-//! 格内高亮胶囊内缩 4dp）；图标与文字为**单色 alpha 蒙版**，运行时按状态 tint，
-//! 再整帧交给 UpdateLayeredWindow（per-pixel alpha），并按显示器 DPI 缩放。
+//! 渲染：资源按 2 倍分辨率预渲染（柔和竖向渐变底、完整半圆、顶部内高光 + 1px 描边、
+//! 格内胶囊内缩 2dp、激活态渐变 + 内高光边）；图标与文字为**单色 alpha 蒙版**，
+//! 运行时按状态 tint，整帧转换为预乘 alpha 后交给 UpdateLayeredWindow（per-pixel alpha），
+//! 并按显示器 DPI 缩放。
 //!
 //! 行为：默认右下角贴工作区边缘；可拖动（会话内记忆，重启回默认）；
 //! 左键点格切换状态，右键任意位置打开设置中心；失焦/切换输入法自动隐藏。
@@ -42,10 +43,10 @@ use windows_core::{w, HSTRING, PCWSTR};
 const WND_CLASS: &str = "Xunyin.StatusBar";
 
 // ── 几何（逻辑 dp；资源为 2 倍）─────────────────────────────────────────────
-const GRIP_W: i32 = 12; // 拖动柄宽度
-const CELL_W: i32 = 30; // 每格宽度
-const HEIGHT: i32 = 30; // 条厚
-const WIDTH: i32 = GRIP_W + CELL_W * 5; // 162：柄 + 5 格
+const GRIP_W: i32 = 14; // 拖动柄宽度
+const CELL_W: i32 = 32; // 每格宽度
+const HEIGHT: i32 = 32; // 条厚
+const WIDTH: i32 = GRIP_W + CELL_W * 5; // 174：柄 + 5 格
 const ASSET_W: usize = (WIDTH as usize) * 2;
 const ASSET_H: usize = (HEIGHT as usize) * 2;
 const TILE: usize = (CELL_W as usize) * 2; // 单格 tile 尺寸（2 倍）
@@ -59,9 +60,9 @@ const CELL_SETTINGS: i32 = 4;
 const CELL_COUNT: i32 = 5;
 
 // ── 配色（对齐 WindInput 默认主题）──────────────────────────────────────────
-const FG: [u8; 3] = [72, 72, 78]; // 常态内容
+const FG: [u8; 3] = [58, 68, 84]; // 常态内容（略偏蓝灰，与渐变底更协调）
 const HL_FG: [u8; 3] = [255, 255, 255]; // 激活格内容
-const SETTINGS_FG: [u8; 3] = [140, 140, 148]; // 设置齿轮更淡
+const SETTINGS_FG: [u8; 3] = [128, 141, 160]; // 设置齿轮更淡
 
 // 自定义窗口消息（TSF 线程 → UI 线程）
 const MSG_SHOW: u32 = WM_APP + 1; // WPARAM 位：1=ascii 2=full 4=punct
@@ -606,11 +607,21 @@ impl StatusBar {
         );
         // 目标点所在显示器的 DPI，而不是窗口当前（可能还在旧屏）的 DPI。
         let (ww, wh) = self.size_at(x, y);
-        let frame = if ww as usize == ASSET_W && wh as usize == ASSET_H {
+        let mut frame = if ww as usize == ASSET_W && wh as usize == ASSET_H {
             frame2x
         } else {
             scale_frame(&frame2x, ASSET_W, ASSET_H, ww as usize, wh as usize)
         };
+        // UpdateLayeredWindow + AC_SRC_ALPHA 要求预乘 alpha；合成阶段用直通 alpha 混合，
+        // 到最后一帧再统一预乘，避免半透明描边/抗锯齿边缘出现发白毛边。
+        for px in frame.chunks_exact_mut(4) {
+            let a = px[3] as u32;
+            if a < 255 {
+                px[0] = (px[0] as u32 * a / 255) as u8;
+                px[1] = (px[1] as u32 * a / 255) as u8;
+                px[2] = (px[2] as u32 * a / 255) as u8;
+            }
+        }
         unsafe {
             let screen = GetDC(None);
             if screen.0.is_null() {

@@ -53,14 +53,14 @@ const R_ROW: i32 = 6;
 /// 勾选框圆角
 const R_BOX: i32 = 5;
 /// 字号层级：页面标题 / 分组标题 / 正文 / 说明
-const FS_PAGE: i32 = 21;
+const FS_PAGE: i32 = 23;
 const FS_SECTION: i32 = 16;
 const FS_BODY: i32 = 14;
 const FS_CAPTION: i32 = 12;
 /// 侧栏功能项字号：介于分类标题与说明文字之间
-const FS_NAV_ITEM: i32 = 13;
+const FS_NAV_ITEM: i32 = 14;
 /// 侧栏分类标题字号
-const FS_NAV_GROUP: i32 = 16;
+const FS_NAV_GROUP: i32 = 15;
 
 // 纵向节奏也收成几档：卡片标题 48、每个设置行 48、卡片底部留白 12。
 // 所有卡片高度都由 `card_h(行数)` 算出来，不再一页手写一串 92/226/330 ——
@@ -222,11 +222,12 @@ fn page_header(app: &mut App, dc: HDC, x: i32, y: i32, w: i32) -> i32 {
         let tile = RECT {
             left: x,
             top: y,
-            right: x + app.s(46),
-            bottom: y + app.s(46),
+            right: x + app.s(48),
+            bottom: y + app.s(48),
         };
         if let Some(g) = Gfx::new(dc) {
-            g.fill_round(tile, app.s(12), t.accent_soft);
+            g.fill_round(tile, app.s(14), t.accent_soft);
+            g.stroke_round(tile, app.s(14), argb(t.accent, 0.18), 1.0);
         }
         let (glyph, ifont) = if app.icon_font_ok {
             (def.icon, app.font_icon)
@@ -242,9 +243,9 @@ fn page_header(app: &mut App, dc: HDC, x: i32, y: i32, w: i32) -> i32 {
             DT_CENTER,
             true,
         );
-        let tx = x + app.s(60);
-        let tw = w - app.s(60);
-        text(
+        let tx = x + app.s(62);
+        let tw = w - app.s(62);
+        text_tracked(
             dc,
             RECT { left: tx, top: y - app.s(2), right: tx + tw, bottom: y + app.s(30) },
             title,
@@ -252,6 +253,7 @@ fn page_header(app: &mut App, dc: HDC, x: i32, y: i32, w: i32) -> i32 {
             t.text,
             DT_LEFT,
             true,
+            1,
         );
         if !subtitle.is_empty() {
             text_ellipsis(
@@ -259,7 +261,7 @@ fn page_header(app: &mut App, dc: HDC, x: i32, y: i32, w: i32) -> i32 {
                 RECT { left: tx, top: y + app.s(31), right: tx + tw, bottom: y + app.s(53) },
                 subtitle,
                 app.font_small,
-                t.text3,
+                t.text2,
                 DT_LEFT,
             );
         }
@@ -449,6 +451,9 @@ enum Id {
     SyncPull,
     SceneCombo,
     ComboItem(usize),
+    WinMinimize,
+    WinMaximize,
+    WinClose,
     /// 右侧滚动条的拖动命中区（内容超出窗口时才登记）
     ScrollBar,
 }
@@ -923,6 +928,22 @@ unsafe fn text_ellipsis(
     SelectObject(dc, old);
 }
 
+/// 带字距的单行文字：标题类文字加一点字距，比默认紧排更有呼吸感。
+unsafe fn text_tracked(
+    dc: HDC,
+    r: RECT,
+    s: &str,
+    font: HFONT,
+    color: u32,
+    align: DRAW_TEXT_FORMAT,
+    vcenter: bool,
+    extra: i32,
+) {
+    let old = SetTextCharacterExtra(dc, extra);
+    text(dc, r, s, font, color, align, vcenter);
+    let _ = SetTextCharacterExtra(dc, old);
+}
+
 /// ARGB → COLORREF（GDI 文字/画笔用）。
 ///
 /// ARGB 的字节序是 A R G B，COLORREF 是 0x00BBGGRR —— 要做的是把 **R 与 B 对调**。
@@ -1180,7 +1201,7 @@ impl App {
                 right: x + w - self.s(18),
                 bottom: ty + self.s(22),
             };
-            text(dc, tr, title, self.font_section, t.text, DT_LEFT, true);
+            text_tracked(dc, tr, title, self.font_section, t.text, DT_LEFT, true, 1);
             // 标题右侧一行小字：这张卡是干什么的。
             // 传空串就不画 —— 大多数卡片名本身就够清楚，只在容易混淆的地方写。
             if !desc.is_empty() {
@@ -1812,7 +1833,20 @@ unsafe fn font_face_name(font: &HFONT) -> String {
                     PCWSTR(fam.as_ptr()),
                 )
             };
-            let mk = |px: i32, weight: i32| mk_family("Microsoft YaHei UI", px, weight);
+            // 统一使用现代无衬线字体：优先 Noto Sans SC（若系统已安装），
+            // 否则退回 Windows 自带的 Microsoft YaHei UI。
+            let mut ui_family = "Microsoft YaHei UI";
+            for candidate in ["Noto Sans SC", "Microsoft YaHei UI"] {
+                let probe = mk_family(candidate, 14, FW_NORMAL.0 as i32);
+                let actual = Self::font_face_name(&probe).to_lowercase();
+                let ok = !probe.0.is_null() && actual.contains(&candidate.to_lowercase());
+                let _ = DeleteObject(HGDIOBJ(probe.0));
+                if ok {
+                    ui_family = candidate;
+                    break;
+                }
+            }
+            let mk = |px: i32, weight: i32| mk_family(ui_family, px, weight);
             self.font = mk(FS_BODY, FW_NORMAL.0 as i32);
             self.font_bold = mk(FS_BODY, FW_SEMIBOLD.0 as i32);
             self.font_small = mk(FS_CAPTION, FW_NORMAL.0 as i32);
@@ -1820,9 +1854,9 @@ unsafe fn font_face_name(font: &HFONT) -> String {
             self.font_section = mk(FS_SECTION, FW_SEMIBOLD.0 as i32);
             // 侧栏主从字体：分类用方正楷体_GBK，功能模块用方正仿宋_GBK；
             // 缺少字体时 mk_family 会回退到系统默认字体，不会导致崩溃
-            self.font_nav_item = mk_family("方正仿宋_GBK", FS_NAV_ITEM, FW_NORMAL.0 as i32);
-            self.font_nav_item_bold = mk_family("方正仿宋_GBK", FS_NAV_ITEM, FW_SEMIBOLD.0 as i32);
-            self.font_nav_group = mk_family("方正楷体_GBK", FS_NAV_GROUP, FW_NORMAL.0 as i32);
+            self.font_nav_item = mk(FS_NAV_ITEM, FW_NORMAL.0 as i32);
+            self.font_nav_item_bold = mk(FS_NAV_ITEM, FW_SEMIBOLD.0 as i32);
+            self.font_nav_group = mk(FS_NAV_GROUP, FW_SEMIBOLD.0 as i32);
             // 侧栏图标：Win11 是 Segoe Fluent Icons，Win10 是 Segoe MDL2 Assets，
             // 两者这几个码位是同一套（都实测过点阵）。都没有（精简系统）就退回 emoji。
             let mut icon_ok = false;
@@ -2647,6 +2681,20 @@ impl App {
             self.combo_open = None;
         }
         match id {
+            Id::WinMinimize => {
+                let _ = unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
+            }
+            Id::WinMaximize => {
+                let next = if unsafe { IsZoomed(self.hwnd).as_bool() } {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                let _ = unsafe { ShowWindow(self.hwnd, next) };
+            }
+            Id::WinClose => {
+                let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
             Id::Nav(i) => {
                 self.page = i;
                 self.nav_open = Some(nav_group_of_page(i));
@@ -3464,9 +3512,203 @@ fn drag_slider(app: &mut App, id: Id, x: i32) {
     }
 }
 
+/// 自绘窗口右上角的最小化 / 最大化 / 关闭按钮矩形（逻辑单位按 DPI 缩放）。
+fn window_button_rects(app: &App, client_w: i32) -> [RECT; 3] {
+    let bw = app.s(34);
+    let bh = app.s(28);
+    let gap = app.s(2);
+    let top = app.s(12);
+    let right = client_w - app.s(12);
+    let close = RECT { left: right - bw, top, right, bottom: top + bh };
+    let maximize = RECT {
+        left: close.left - gap - bw,
+        top,
+        right: close.left - gap,
+        bottom: top + bh,
+    };
+    let minimize = RECT {
+        left: maximize.left - gap - bw,
+        top,
+        right: maximize.left - gap,
+        bottom: top + bh,
+    };
+    [minimize, maximize, close]
+}
+
+fn draw_window_controls(app: &mut App, dc: HDC, client_w: i32) {
+    let t = app.theme.clone();
+    let rects = window_button_rects(app, client_w);
+    let zoomed = unsafe { IsZoomed(app.hwnd).as_bool() };
+    unsafe {
+        for (i, r) in rects.iter().enumerate() {
+            let id = match i {
+                0 => Id::WinMinimize,
+                1 => Id::WinMaximize,
+                _ => Id::WinClose,
+            };
+            let hot = app.hover == Some(id) || app.pressed == Some(id);
+            if hot {
+                let bg = if i == 2 { 0xFFE81123 } else { t.hover };
+                if let Some(g) = Gfx::new(dc) {
+                    g.fill_round(*r, app.s(7), bg);
+                }
+            }
+            let color = if hot && i == 2 {
+                0xFFFFFFFF
+            } else if hot {
+                t.text
+            } else {
+                t.text2
+            };
+            if app.icon_font_ok {
+                let glyph = match i {
+                    0 => "\u{E921}",
+                    1 => {
+                        if zoomed {
+                            "\u{E923}"
+                        } else {
+                            "\u{E922}"
+                        }
+                    }
+                    _ => "\u{E8BB}",
+                };
+                text(dc, *r, glyph, app.font_icon, color, DT_CENTER, true);
+            } else {
+                let cx = (r.left + r.right) / 2;
+                let cy = (r.top + r.bottom) / 2;
+                let sz = app.s(9);
+                let lw = ((app.dpi as i32 + 95) / 96).max(1);
+                match i {
+                    0 => gdi_polyline(dc, &[(cx - sz / 2, cy), (cx + sz / 2, cy)], color, lw),
+                    1 => {
+                        if zoomed {
+                            let o = app.s(3);
+                            gdi_polyline(
+                                dc,
+                                &[
+                                    (cx - sz / 2 + o, cy - sz / 2),
+                                    (cx + sz / 2, cy - sz / 2),
+                                    (cx + sz / 2, cy + sz / 2 - o),
+                                    (cx - sz / 2 + o, cy + sz / 2 - o),
+                                    (cx - sz / 2 + o, cy - sz / 2),
+                                ],
+                                color,
+                                lw,
+                            );
+                            gdi_polyline(
+                                dc,
+                                &[
+                                    (cx - sz / 2, cy - sz / 2 + o),
+                                    (cx - sz / 2, cy + sz / 2),
+                                    (cx + sz / 2 - o, cy + sz / 2),
+                                    (cx + sz / 2 - o, cy - sz / 2 + o),
+                                    (cx - sz / 2, cy - sz / 2 + o),
+                                ],
+                                color,
+                                lw,
+                            );
+                        } else {
+                            gdi_polyline(
+                                dc,
+                                &[
+                                    (cx - sz / 2, cy - sz / 2),
+                                    (cx + sz / 2, cy - sz / 2),
+                                    (cx + sz / 2, cy + sz / 2),
+                                    (cx - sz / 2, cy + sz / 2),
+                                    (cx - sz / 2, cy - sz / 2),
+                                ],
+                                color,
+                                lw,
+                            );
+                        }
+                    }
+                    _ => {
+                        gdi_polyline(dc, &[(cx - sz / 2, cy - sz / 2), (cx + sz / 2, cy + sz / 2)], color, lw);
+                        gdi_polyline(dc, &[(cx + sz / 2, cy - sz / 2), (cx - sz / 2, cy + sz / 2)], color, lw);
+                    }
+                }
+            }
+            app.hits.push(Hit { id, rect: *r });
+        }
+    }
+}
+
 extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            // 无边框窗口没有非客户区：阻止默认的非客户区擦除/标题栏绘制，
+            // 否则拖动边缘缩放时系统会在边框位置反复画再被客户区盖掉，肉眼就是边框抖动。
+            WM_NCACTIVATE => LRESULT(1),
+            WM_NCPAINT => LRESULT(0),
+            WM_NCCALCSIZE => {
+                // 去掉系统标题栏；最大化时把窗口内容缩回工作区，避免内容被屏幕边缘裁掉。
+                if wparam.0 != 0 {
+                    if IsZoomed(hwnd).as_bool() {
+                        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+                        let inset = ((8 * dpi) / 96).max(1);
+                        let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                        params.rgrc[0].left += inset;
+                        params.rgrc[0].top += inset;
+                        params.rgrc[0].right -= inset;
+                        params.rgrc[0].bottom -= inset;
+                    }
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_NCHITTEST => {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                if let Some(app) = main_of(hwnd) {
+                    let buttons = window_button_rects(app, rc.right);
+                    if buttons.iter().any(|r| {
+                        pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+                    }) {
+                        return LRESULT(HTCLIENT as isize);
+                    }
+                    if !IsZoomed(hwnd).as_bool() {
+                        let edge = app.s(6).max(4);
+                        let l = pt.x < edge;
+                        let r = pt.x >= rc.right - edge;
+                        let t = pt.y < edge;
+                        let b = pt.y >= rc.bottom - edge;
+                        let code = match (l, r, t, b) {
+                            (true, _, true, _) => HTTOPLEFT,
+                            (true, _, _, true) => HTBOTTOMLEFT,
+                            (_, true, true, _) => HTTOPRIGHT,
+                            (_, true, _, true) => HTBOTTOMRIGHT,
+                            (true, _, _, _) => HTLEFT,
+                            (_, true, _, _) => HTRIGHT,
+                            (_, _, true, _) => HTTOP,
+                            (_, _, _, true) => HTBOTTOM,
+                            _ => 0,
+                        };
+                        if code != 0 {
+                            return LRESULT(code as isize);
+                        }
+                    }
+                    // 顶部空白区可拖动 / 双击最大化；按钮区域已在上面放行给客户区
+                    if pt.y < app.s(54) {
+                        return LRESULT(HTCAPTION as isize);
+                    }
+                }
+                LRESULT(HTCLIENT as isize)
+            }
+            WM_NCMOUSEMOVE => {
+                // 从自绘按钮移到标题拖动区时清掉按钮悬停态
+                if let Some(app) = main_of(hwnd) {
+                    if matches!(app.hover, Some(Id::WinMinimize | Id::WinMaximize | Id::WinClose)) {
+                        app.hover = None;
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_CREATE => {
                 let app = App::create(hwnd);
                 let bg_core = app.core.clone();
@@ -3734,11 +3976,25 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 LRESULT(0)
             }
             WM_SIZE => {
-                if let Some(app) = main_of(hwnd) {
-                    app.hits.clear();
+                // SIZE_MINIMIZED(1)：最小化时不重绘，避免无意义的重绘与 0 尺寸布局。
+                if wparam.0 != 1 {
+                    if let Some(app) = main_of(hwnd) {
+                        app.hits.clear();
+                    }
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    // 立即把新尺寸的双缓冲帧刷上去，窗口边框与内容保持同步，不出现一帧滞后。
+                    let _ = UpdateWindow(hwnd);
                 }
-                let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
+            }
+            WM_WINDOWPOSCHANGING => {
+                // 缩放时禁止系统把旧的客户端位图拉伸拷贝到新尺寸，等双缓冲整帧重绘，
+                // 避免边框附近出现旧帧残影闪动。
+                if lparam.0 != 0 {
+                    let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                    wp.flags |= SWP_NOCOPYBITS;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_DPICHANGED => {
                 // Win32 通过 lParam 传来建议的新窗口矩形：直接用建议缩放并钳到
@@ -3802,7 +4058,16 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 LRESULT(0)
             }
             WM_SETCURSOR => {
-                if let Some(c) = LoadCursorW(None, IDC_ARROW).ok() {
+                // 自绘无边框后仍要让指针在边缘显示对应的缩放箭头
+                let ht = (lparam.0 & 0xFFFF) as u32;
+                let id = match ht {
+                    HTLEFT | HTRIGHT => IDC_SIZEWE,
+                    HTTOP | HTBOTTOM => IDC_SIZENS,
+                    HTTOPLEFT | HTBOTTOMRIGHT => IDC_SIZENWSE,
+                    HTTOPRIGHT | HTBOTTOMLEFT => IDC_SIZENESW,
+                    _ => IDC_ARROW,
+                };
+                if let Some(c) = LoadCursorW(None, id).ok() {
                     SetCursor(Some(c));
                 }
                 LRESULT(1)
@@ -3881,7 +4146,9 @@ pub fn run() {
         let hmod = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: WNDCLASS_STYLES(CS_HREDRAW.0 | CS_VREDRAW.0 | CS_DBLCLKS.0),
+            // 不再使用 CS_HREDRAW/CS_VREDRAW：尺寸变化由 WM_SIZE 统一失效一次并走双缓冲重绘，
+            // 系统默认擦除会与自绘双缓冲叠在一起造成边框闪动。
+            style: WNDCLASS_STYLES(CS_DBLCLKS.0),
             lpfnWndProc: Some(wnd_proc),
             hInstance: HINSTANCE(hmod.0),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -3897,7 +4164,7 @@ pub fn run() {
             WINDOW_EX_STYLE(0),
             PCWSTR(main_cls.as_ptr()),
             PCWSTR(title.as_ptr()),
-            WS_OVERLAPPEDWINDOW,
+            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1020,
@@ -3911,10 +4178,7 @@ pub fn run() {
         if hwnd.0.is_null() {
             return;
         }
-        // 深色模式下让标题栏跟着深色（内容区是自绘的，DWM 不知道）
-        if system_prefers_dark() {
-            set_dark_title_bar(hwnd, true);
-        }
+        // 无边框窗口：顶部不再保留系统标题栏，标题区与拖动区域完全由内容自绘
         // 初始窗口按 DPI 放大，并留出任务栏/屏幕边缘：以前写死 1020×700 物理像素，
         // 150% 缩放下只有 680×467 逻辑像素，比最小尺寸还小，一打开就挤成一团。
         {
@@ -3941,8 +4205,8 @@ pub fn run() {
             };
             let sw = (mw - 24).max(320);
             let sh = (mh - 48).max(240);
-            let min_w = (760 * dpi / 96).min(sw);
-            let min_h = (560 * dpi / 96).min(sh);
+            let min_w = (940 * dpi / 96).min(sw);
+            let min_h = (620 * dpi / 96).min(sh);
             let ww = (1080 * dpi / 96).clamp(min_w, sw);
             let wh = (800 * dpi / 96).clamp(min_h, sh);
             let wx = ml + ((mw - ww) / 2).max(0);
@@ -3983,6 +4247,11 @@ fn paint(app: &mut App) {
         let mut rc = RECT::default();
         let _ = GetClientRect(app.hwnd, &mut rc);
         let (w, h) = (rc.right, rc.bottom);
+        // 最小化时客户区变为 0×0：直接结束本次绘制，避免后续按尺寸裁剪时出现 min > max 崩溃。
+        if w <= 0 || h <= 0 || IsIconic(app.hwnd).as_bool() {
+            let _ = EndPaint(app.hwnd, &ps);
+            return;
+        }
         // 离屏画布常驻复用：窗口尺寸不变时不再每帧 CreateCompatibleBitmap/DeleteObject。
         // 整窗先在内存里画完，最后一次性 BitBlt，避免控件逐块闪烁。
         if app.mem_dc.0.is_null() || app.mem_w != w || app.mem_h != h {
@@ -4025,26 +4294,26 @@ fn paint(app: &mut App) {
             // 品牌标记：强调色圆角方块 + 右侧标题，比纯文字更像一个成熟产品的设置中心
             let mark = RECT {
                 left: app.s(20),
-                top: app.s(22),
-                right: app.s(56),
+                top: app.s(20),
+                right: app.s(58),
                 bottom: app.s(58),
             };
             if let Some(g) = Gfx::new(mem) {
-                g.fill_round(mark, 10, t.accent);
+                g.fill_round(mark, app.s(12), t.accent);
             }
             text(mem, mark, "音", app.font_section, 0xFFFFFFFF, DT_CENTER, true);
             let lr = RECT {
-                left: app.s(66),
-                top: app.s(20),
+                left: app.s(68),
+                top: app.s(19),
                 right: side_w - app.s(10),
                 bottom: app.s(42),
             };
-            text(mem, lr, "迅音输入法", app.font_section, t.text, DT_LEFT, true);
+            text_tracked(mem, lr, "迅音输入法", app.font_section, t.text, DT_LEFT, true, 1);
             let sr = RECT {
-                left: app.s(67),
-                top: app.s(43),
+                left: app.s(69),
+                top: app.s(42),
                 right: side_w - app.s(10),
-                bottom: app.s(61),
+                bottom: app.s(60),
             };
             text(mem, sr, "设置中心", app.font_small, t.text3, DT_LEFT, true);
         }
@@ -4083,14 +4352,21 @@ fn paint(app: &mut App) {
                     right: header.right - app.s(6),
                     bottom: ny + gh,
                 };
-                text(
+                text_tracked(
                     mem,
                     label,
                     PAGES[*start].group,
                     app.font_nav_group,
-                    if open { t.accent } else { t.text2 },
+                    if open {
+                        t.accent
+                    } else if app.hover == Some(header_id) {
+                        t.text
+                    } else {
+                        t.text2
+                    },
                     DT_LEFT,
                     true,
+                    1,
                 );
                 let hit_rect = RECT {
                     left: header.left,
@@ -4176,7 +4452,8 @@ fn paint(app: &mut App) {
         if app.nav_max > 0 {
             let track_h = (nav_bot - nav_top).max(1);
             let ratio = (track_h as f32 / nav_content.max(1) as f32).clamp(0.0, 1.0);
-            let thumb_h = ((track_h as f32 * ratio).round() as i32).clamp(app.s(24), track_h);
+            let min_thumb = app.s(24).min(track_h);
+            let thumb_h = ((track_h as f32 * ratio).round() as i32).clamp(min_thumb, track_h);
             let frac = (app.nav_scroll as f32 / app.nav_max.max(1) as f32).clamp(0.0, 1.0);
             let thumb_top = nav_top + ((track_h - thumb_h) as f32 * frac).round() as i32;
             let tx = side_w - app.s(8);
@@ -4448,6 +4725,9 @@ fn paint(app: &mut App) {
             }
             text(mem, r, &msg, app.font, 0xFFFFFFFF, DT_CENTER, true);
         }
+
+        // 窗口控制按钮（自绘，位于右上角，不再依赖系统标题栏）
+        draw_window_controls(app, mem, w);
 
         let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
         let _ = EndPaint(app.hwnd, &mut ps);
